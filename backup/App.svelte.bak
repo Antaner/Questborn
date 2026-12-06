@@ -1,0 +1,2618 @@
+<script>
+  import { STAT_KEYS, STATS, RPG_STAT_KEYS, normalizeStats, calculateStats, calculateRpgStats } from "./stats.js";
+  import { groupQuestHistory } from "./log-groups.js";
+  import { ideaKey, readIdeaMemory, rememberIdeas, ideaContext } from "./idea-memory.js";
+  /** @typedef {"side" | "main" | "odyssey"} QuestKind */
+  /** @typedef {"common" | "rare" | "epic" | "legendary" | "mythic"} Rarity */
+  /** @typedef {"active" | "completed" | "abandoned"} QuestStatus */
+  /** @typedef {{id: number, text: string, description?: string, kind: QuestKind, rarity: Rarity, once?: boolean, stats?: string[], draws?: number, lastDraw?: number}} Quest */
+  /** @typedef {{id: number, questId?: number | null, text: string, description?: string, note?: string, kind: QuestKind, rarity: Rarity, xp: number, stats?: string[], acceptedAt?: string, endedAt?: string | null, status: QuestStatus, quickCompleted?: boolean, oneTimeRemoved?: boolean}} HistoryEntry */
+  /** @typedef {Omit<HistoryEntry, "kind" | "rarity" | "xp"> & {kind?: string, rarity?: string, xp?: number}} StoredHistoryEntry */
+  /** @typedef {{qid: number, text: string, description: string, kind: QuestKind, rarity: Rarity, xp: number, stats: string[]}} Offer */
+  /** @typedef {Quest & {added: boolean}} Idea */
+  /* ============================================================
+     EINSTELLUNGEN: hier kannst du alles Wichtige anpassen
+     ============================================================ */
+
+  // Quest-Arten. Name, Symbol und Basis-XP lassen sich hier ändern.
+  const KINDS = {
+    side: {
+      label: "Side Quest",
+      short: "Side",
+      icon: "⚡",
+      baseXp: 10,
+      blurb: "A quick win for today. Roll as often as you like.",
+    },
+    main: {
+      label: "Main Quest",
+      short: "Main",
+      icon: "⚔",
+      baseXp: 40,
+      blurb: "A bigger task that takes a few days.",
+    },
+    odyssey: {
+      label: "Odyssey",
+      short: "Odyssey",
+      icon: "⛰",
+      baseXp: 150,
+      blurb: "A multi-week journey that moves your life forward.",
+    },
+  };
+  /** @type {QuestKind[]} */
+  const KIND_KEYS = ["side", "main", "odyssey"];
+  /** @type {QuestKind[]} */
+  const ACTIVE_ORDER = ["odyssey", "main", "side"];
+
+  // Seltenheit: mult = XP-Faktor, weight = wie oft sie beim Rollen vorkommt
+  const RARITIES = {
+    common: { label: "Common", mult: 1, weight: 50, color: "#51d98b" },
+    rare: { label: "Rare", mult: 1.5, weight: 30, color: "#4cc9f0" },
+    epic: { label: "Epic", mult: 2.5, weight: 15, color: "#b86bff" },
+    legendary: { label: "Legendary", mult: 4, weight: 5, color: "#ffb703" },
+    mythic: { label: "Mythic", mult: 6, weight: 1, color: "#ff4de3" },
+  };
+  /** @type {Rarity[]} */
+  const RARITY_KEYS = ["common", "rare", "epic", "legendary", "mythic"];
+
+  // So viele Optionen siehst du pro Wurf höchstens (1 + 2 weitere)
+  const MAX_OFFERS = 3;
+
+  // Das braucht es, um Odyssey-Quests freizuschalten
+  const ODYSSEY_UNLOCK = { level: 5, sides: 10, mains: 3 };
+
+  // Gewichtung beim Rollen (keine harten Regeln, nur Wahrscheinlichkeiten)
+  const NEVER_DRAWN_BOOST = 2; // noch nie gezogene Quests: doppelt so wahrscheinlich
+  const REPEAT_PENALTY = 0.98; // direkt nach dem Ziehen: Gewicht sinkt um 98 %
+  const REPEAT_RECOVERY = 0.6; // pro weiterem Wurf erholt sich das Gewicht
+  const FREQUENCY_PENALTY = 0.5; // je öfter gezogen als die anderen, desto seltener
+
+  /** @type {[number, string][]} */
+  const TITLES = [
+    [1, "Wanderer"],
+    [3, "Apprentice"],
+    [5, "Adventurer"],
+    [8, "Pathfinder"],
+    [12, "Champion"],
+    [16, "Hero"],
+    [20, "Legend"],
+  ];
+
+  // KI-Anbindung (direkt aus dem Browser, mit deinem eigenen API-Key)
+  const API_URL = "https://api.anthropic.com/v1/messages";
+  const AI_MODEL = "claude-haiku-5-5"; // klein, schnell und günstig
+  const AI_EFFORT = "low"; // "low" = schnell; "medium" = etwas durchdachter
+  const KEY_STORE = "questborn-api-key";
+  const CTX_STORE = "questborn-ai-context";
+  const INTEREST_STORE = "questborn-interests";
+  const IDEA_MEMORY_STORE = "questborn-idea-memory";
+  const REWARDS = ["Enjoy a favorite treat", "Take guilt-free time to rest", "Buy yourself a cake", "Make time for a favorite hobby", "Plan a relaxing day off if you can"];
+
+  /* ============================================================
+     Hilfsfunktionen für XP, Level und Freischaltung
+     ============================================================ */
+
+  /**
+   * @param {keyof typeof KINDS} kind
+   * @param {keyof typeof RARITIES} rarity
+   */
+  const xpFor = (kind, rarity) =>
+          Math.round(KINDS[kind].baseXp * RARITIES[rarity].mult);
+
+  // XP, die für den Aufstieg von diesem Level zum nächsten nötig sind
+  /** @param {number} level */
+  const xpToNext = (level) => 50 + 30 * (level - 1);
+
+  /** @param {number} total */
+  function levelInfo(total) {
+    let level = 1;
+    let rest = total;
+    while (rest >= xpToNext(level)) {
+      rest -= xpToNext(level);
+      level++;
+    }
+    return { level, into: rest, need: xpToNext(level) };
+  }
+
+  /** @param {number} level */
+  function titleFor(level) {
+    let title = TITLES[0][1];
+    for (const [min, name] of TITLES) if (level >= min) title = name;
+    return title;
+  }
+
+  // XP und Zähler werden immer aus dem Quest Log berechnet
+  /** @param {HistoryEntry[]} h */
+  const totalXpOf = (h) =>
+          h
+                  .filter((x) => x.status === "completed")
+                  .reduce((sum, x) => sum + (x.xp ?? 0), 0);
+
+  /**
+   * @param {HistoryEntry[]} h
+   * @param {QuestKind} kind
+   */
+  const countDone = (h, kind) =>
+          h.filter((x) => x.status === "completed" && x.kind === kind).length;
+
+  /**
+   * @param {HistoryEntry[]} h
+   * @param {number} level
+   */
+  function odysseyReqs(h, level) {
+    return [
+      {
+        label: `Reach level ${ODYSSEY_UNLOCK.level}`,
+        have: level,
+        need: ODYSSEY_UNLOCK.level,
+      },
+      {
+        label: `Complete ${ODYSSEY_UNLOCK.sides} ${KINDS.side.label}s`,
+        have: countDone(h, "side"),
+        need: ODYSSEY_UNLOCK.sides,
+      },
+      {
+        label: `Complete ${ODYSSEY_UNLOCK.mains} ${KINDS.main.label}s`,
+        have: countDone(h, "main"),
+        need: ODYSSEY_UNLOCK.mains,
+      },
+    ];
+  }
+
+  /**
+   * @param {HistoryEntry[]} h
+   * @param {number} level
+   */
+  const isUnlocked = (h, level) =>
+          odysseyReqs(h, level).every((r) => r.have >= r.need);
+
+  /* ============================================================
+     Laden und Speichern
+     ============================================================ */
+
+  const KEY = "weekly-main-quest-v3";
+
+  function load() {
+    try {
+      return JSON.parse(localStorage.getItem(KEY) ?? "null") ?? {};
+    } catch {
+      // kaputte oder blockierte Daten ignorieren
+    }
+    return {};
+  }
+
+  // Log-Einträge bekommen sinnvolle Standardwerte
+
+  /**
+   * @param {StoredHistoryEntry} h
+   * @returns {HistoryEntry}
+   */
+  const normEntry = (h) => {
+    const kind = /** @type {QuestKind} */ (KINDS[h.kind] ? h.kind : "main");
+    const rarity = /** @type {Rarity} */ (RARITIES[h.rarity] ? h.rarity : "common");
+    const entry = { ...h, kind, rarity, stats: normalizeStats(h.stats), xp: h.xp ?? xpFor(kind, rarity) };
+    if (h.quickCompleted || (h.questId == null && Object.hasOwn(h, "note"))) {
+      entry.quickCompleted = true;
+      entry.description = [h.description, h.note].filter((value, index, values) => value && values.indexOf(value) === index).join("\n\n");
+      delete entry.note;
+    }
+    return entry;
+  };
+
+  const saved = load();
+
+  /** @type {Quest[]} */
+  let quests = $state(saved.quests ?? []);
+  /** @type {HistoryEntry[]} */
+  let history = $state((/** @type {StoredHistoryEntry[]} */ (saved.history ?? [])).map(normEntry)); // neueste zuerst
+  let seq = $state({ side: 0, main: 0, odyssey: 0, ...(saved.seq ?? {}) });
+  /** @type {{kind: QuestKind, items: Offer[]} | null} */
+  let offers = $state(saved.offers ?? null); // { kind, items: [...] }
+  let claimedRewards = $state(saved.claimedRewards ?? []);
+
+  // Oberfläche
+  /** @type {QuestKind} */
+  let rollKind = $state("side");
+  let newText = $state("");
+  let newDescription = $state("");
+  /** @type {QuestKind} */
+  let newKind = $state("side");
+  /** @type {Rarity} */
+  let newRarity = $state("common");
+  let newOnce = $state(false);
+  /** @type {string[]} */
+  let newStats = $state([]);
+  let addOpen = $state(false);
+  let listOpen = $state(false);
+  let listFilter = $state("all");
+  let display = $state("");
+  let spinning = $state(false);
+  /** @type {number | null} */
+  let editingId = $state(null);
+  let editText = $state("");
+  let editDescription = $state("");
+  /** @type {QuestKind} */
+  let editKind = $state("side");
+  /** @type {Rarity} */
+  let editRarity = $state("common");
+  /** @type {string[]} */
+  let editStats = $state([]);
+  /** @type {number | null} */
+  let logEditingId = $state(null);
+  /** @type {number | null} */
+  let confirmDeleteId = $state(null);
+  /** @type {{variant: string, title: string, lines: string[]} | null} */
+  let celebration = $state(null);
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let celebTimer;
+
+  // KI: Key und Schalter liegen nur in diesem Browser, getrennt von deinen Quests
+  /** @param {string} key */
+  function readLS(key) {
+    try {
+      return localStorage.getItem(key) ?? "";
+    } catch {
+      return "";
+    }
+  }
+  let apiKey = $state(readLS(KEY_STORE));
+  let aiContext = $state(readLS(CTX_STORE) === "1");
+  let keyInput = $state("");
+  let keyError = $state("");
+  let ideasOpen = $state(false);
+  let showSettings = $state(false);
+  /** @type {QuestKind} */
+  let ideaKind = $state("side");
+  let ideaNote = $state(readLS(INTEREST_STORE));
+  let ideaQuickNote = $state("");
+  let recentIdeas = $state((() => {
+    try { return readIdeaMemory(JSON.parse(readLS(IDEA_MEMORY_STORE) || "[]")); }
+    catch { return []; }
+  })());
+  /** @type {Idea[]} */
+  let ideas = $state([]);
+  let ideasLoading = $state(false);
+  let aiError = $state("");
+  let rateLoading = $state(false);
+  let rateNote = $state("");
+  let quickText = $state("");
+  let quickNote = $state("");
+  let quickLoading = $state(false);
+  let quickError = $state("");
+  /** @type {{text: string, note: string, rarity: Rarity, stats: string[], why: string} | null} */
+  let quickRating = $state(null);
+  let statsLoading = $state(false);
+  let statsMessage = $state("");
+  const dailyTasks = ["Empty the dishwasher", "Tidy up", "Do the laundry", "Wash the dishes", "Clean the kitchen"];
+  const statIcons = { fitness: "💪", learning: "📖", focus: "🔥", social: "🤝" };
+  const rpgStats = {
+    strength: { label: "Strength", icon: "⚔️", source: "Level + Fitness" },
+    defense: { label: "Defense", icon: "🛡️", source: "Level + Focus" },
+    dexterity: { label: "Dexterity", icon: "🏹", source: "Level + Fitness + Focus" },
+    wisdom: { label: "Wisdom", icon: "🔮", source: "Level + Learning + Social" },
+  };
+  const statGuide = STAT_KEYS.map((key) => `${key} (${STATS[key].description})`).join(", ");
+
+  // Abgeleitete Werte
+  const total = $derived(totalXpOf(history));
+  const lvl = $derived(levelInfo(total));
+  const characterStats = $derived(calculateStats(history));
+  const logGroups = $derived(groupQuestHistory(history));
+  const heroStats = $derived(calculateRpgStats(lvl.level, characterStats));
+  const done = $derived({
+    side: countDone(history, "side"),
+    main: countDone(history, "main"),
+    odyssey: countDone(history, "odyssey"),
+  });
+  const reqs = $derived(odysseyReqs(history, lvl.level));
+  const odysseyUnlocked = $derived(reqs.every((r) => r.have >= r.need));
+  const activeByKind = $derived(
+          Object.fromEntries(
+                  KIND_KEYS.map((k) => [
+                    k,
+                    history.find((h) => h.kind === k && h.status === "active") ?? null,
+                  ])
+          )
+  );
+  const activeList = $derived(
+          ACTIVE_ORDER.map((k) => activeByKind[k]).filter(Boolean)
+  );
+  const lockedSel = $derived(rollKind === "odyssey" && !odysseyUnlocked);
+  const kindQuests = $derived(quests.filter((q) => q.kind === rollKind));
+  const available = $derived(
+          kindQuests.filter((q) => q.id !== activeByKind[rollKind]?.questId)
+  );
+  const moreAvailable = $derived(
+          offers
+                  ? quests.filter(
+                          (q) =>
+                                  q.kind === offers.kind &&
+                                  q.id !== activeByKind[offers.kind]?.questId &&
+                                  !offers.items.some((i) => i.qid === q.id)
+                  ).length
+                  : 0
+  );
+  const visibleQuests = $derived(
+          listFilter === "all" ? quests : quests.filter((q) => q.kind === listFilter)
+  );
+
+  // Speichert automatisch bei jeder Änderung
+  $effect(() => {
+    try {
+      localStorage.setItem(
+              KEY,
+              JSON.stringify({ quests, history, seq, offers, claimedRewards })
+      );
+    } catch {
+      // Speichern nicht möglich, App läuft trotzdem
+    }
+  });
+
+  /** @param {number} ms */
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  /** @param {string} iso */
+  const fmt = (iso) =>
+          new Date(iso).toLocaleDateString("en-GB", {
+            weekday: "short",
+            day: "numeric",
+            month: "short",
+            year: "numeric",
+          });
+
+  /**
+   * @param {string | null | undefined} iso
+   * @param {boolean} [withTime]
+   */
+  const logDate = (iso, withTime = false) => {
+    if (!iso || Number.isNaN(new Date(iso).getTime())) return "Unknown";
+    const date = new Date(iso);
+    const short = `${date.getDate()}/${date.toLocaleString("en-GB", { month: "short" })}/${String(date.getFullYear()).slice(-2)}`;
+    return withTime ? `${short}, ${date.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}` : short;
+  };
+
+  /** @param {string} iso */
+  const dayNum = (iso) =>
+          Math.max(1, Math.floor((Date.now() - new Date(iso).getTime()) / 86400000) + 1);
+
+  // Umwandlung zwischen ISO-Datum und <input type="date">
+  /** @param {string} iso */
+  function toDateInput(iso) {
+    const d = new Date(iso);
+    /** @param {number} n */
+    const p = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  }
+  /** @param {string} value */
+  function fromDateInput(value) {
+    return new Date(value + "T12:00:00").toISOString();
+  }
+
+  const statusLabel = {
+    active: "In progress",
+    completed: "Completed",
+    abandoned: "Abandoned",
+  };
+
+  // Fokussiert ein Eingabefeld, sobald es erscheint
+  /** @param {HTMLInputElement} node */
+  function focusEl(node) {
+    node.focus();
+    node.select();
+  }
+
+  /** @param {{variant: string, title: string, lines: string[]}} c */
+  function celebrate(c) {
+    celebration = c;
+    clearTimeout(celebTimer);
+    celebTimer = setTimeout(() => (celebration = null), 9000);
+  }
+
+  /* ---------- Quest-Liste ---------- */
+
+  function addQuest() {
+    if (newText.trim() === "") return;
+    quests.push({
+      id: Date.now(),
+      text: newText.trim(),
+      description: newDescription.trim(),
+      kind: newKind,
+      rarity: newRarity,
+      once: newOnce,
+      stats: normalizeStats(newStats),
+      draws: 0,
+    });
+    newText = "";
+    newDescription = "";
+    newOnce = false;
+    newStats = [];
+  }
+
+  /** @param {number} id */
+  function removeQuest(id) {
+    quests = quests.filter((q) => q.id !== id);
+  }
+
+  /** @param {Quest} q */
+  function toggleOnce(q) {
+    q.once = !q.once;
+  }
+
+  /** @param {Quest} q */
+  function startEdit(q) {
+    editingId = q.id;
+    editText = q.text;
+    editDescription = q.description ?? "";
+    editKind = q.kind;
+    editRarity = q.rarity;
+    editStats = normalizeStats(q.stats);
+  }
+
+  /** @param {Quest} q */
+  function saveEdit(q) {
+    if (editText.trim() !== "") q.text = editText.trim();
+    q.description = editDescription.trim();
+    q.kind = editKind;
+    q.rarity = editRarity;
+    q.stats = normalizeStats(editStats);
+    editingId = null;
+  }
+
+  function cancelEdit() {
+    editingId = null;
+  }
+
+  /* ---------- Rollen mit Gewichtung ---------- */
+
+  // Wählt eine Quest zufällig, aber nach Gewicht:
+  // - Seltenheit bestimmt, wie oft eine Stufe vorkommt
+  // - gerade erst Gezogenes ist unwahrscheinlicher, erholt sich aber mit jedem Wurf
+  // - Quests, die schon öfter dran waren als andere der gleichen Seltenheit, werden seltener
+  // - Quests, die noch nie dran waren, bekommen einen Bonus
+  /**
+   * @param {QuestKind} kind
+   * @param {number[]} excludeIds
+   */
+  function pickQuest(kind, excludeIds) {
+    const activeQuestId = activeByKind[kind]?.questId;
+    const all = quests.filter((q) => q.kind === kind);
+    const pool = all.filter(
+            (q) => q.id !== activeQuestId && !excludeIds.includes(q.id)
+    );
+    if (pool.length === 0) return null;
+
+    /** @type {Partial<Record<Rarity, number>>} */
+    const perTier = {};
+    for (const q of pool) perTier[q.rarity] = (perTier[q.rarity] ?? 0) + 1;
+
+    // Ausgleich nur innerhalb einer Seltenheitsstufe, sonst würde er die Seltenheit aufheben
+    /** @type {Partial<Record<Rarity, number>>} */
+    const minDraws = {};
+    for (const q of all) {
+      minDraws[q.rarity] = Math.min(minDraws[q.rarity] ?? Infinity, q.draws ?? 0);
+    }
+    const seqNow = seq[kind] ?? 0;
+
+    const weights = pool.map((q) => {
+      const draws = q.draws ?? 0;
+      let w = RARITIES[q.rarity].weight / perTier[q.rarity];
+      if (draws === 0) {
+        w *= NEVER_DRAWN_BOOST;
+      } else {
+        const ago = seqNow - (q.lastDraw ?? 0) + 1; // 1 = zuletzt gezogen
+        w *= 1 - REPEAT_PENALTY * Math.pow(REPEAT_RECOVERY, ago - 1);
+      }
+      w /= 1 + FREQUENCY_PENALTY * (draws - minDraws[q.rarity]);
+      return Math.max(w, 0.0001);
+    });
+
+    let r = Math.random() * weights.reduce((a, b) => a + b, 0);
+    for (let i = 0; i < pool.length; i++) {
+      r -= weights[i];
+      if (r <= 0) return pool[i];
+    }
+    return pool[pool.length - 1];
+  }
+
+  /**
+   * @param {QuestKind} kind
+   * @param {boolean} quick
+   */
+  async function runSpin(kind, quick) {
+    spinning = true;
+    listOpen = false;
+    editingId = null;
+    confirmDeleteId = null;
+
+    const names = quests.filter((q) => q.kind === kind);
+    let pause = 60;
+    const limit = quick ? 260 : 450;
+    let last = null;
+    while (pause < limit) {
+      let candidate = names[Math.floor(Math.random() * names.length)];
+      while (names.length > 1 && candidate === last) {
+        candidate = names[Math.floor(Math.random() * names.length)];
+      }
+      last = candidate;
+      display = candidate.text;
+      await wait(pause);
+      pause *= 1.15;
+    }
+
+    display = "...";
+    await wait(quick ? 350 : 900);
+  }
+
+  /**
+   * @param {QuestKind} kind
+   * @param {Quest} q
+   */
+  function reveal(kind, q) {
+    q.draws = (q.draws ?? 0) + 1;
+    seq[kind] = (seq[kind] ?? 0) + 1;
+    q.lastDraw = seq[kind];
+
+    const item = {
+      qid: q.id,
+      text: q.text,
+      description: q.description ?? "",
+      kind,
+      rarity: q.rarity,
+      xp: xpFor(kind, q.rarity),
+      stats: normalizeStats(q.stats),
+    };
+    if (offers) offers.items.push(item);
+    else offers = { kind, items: [item] };
+    spinning = false;
+  }
+
+  async function roll() {
+    if (spinning || offers || lockedSel) return;
+    const kind = rollKind;
+    const target = pickQuest(kind, []);
+    if (!target) return;
+    celebration = null;
+    await runSpin(kind, false);
+    reveal(kind, target);
+  }
+
+  async function drawAnother() {
+    if (spinning || !offers || offers.items.length >= MAX_OFFERS) return;
+    const kind = offers.kind;
+    const target = pickQuest(
+            kind,
+            offers.items.map((i) => i.qid)
+    );
+    if (!target) return;
+    await runSpin(kind, true);
+    reveal(kind, target);
+  }
+
+  function dismissOffers() {
+    if (spinning) return;
+    offers = null;
+  }
+
+  /** @param {Offer} item */
+  function accept(item) {
+    if (spinning) return;
+    // Eine laufende Quest der gleichen Art wird dadurch ersetzt
+    const prev = activeByKind[item.kind];
+    if (prev) {
+      prev.status = "abandoned";
+      prev.endedAt = new Date().toISOString();
+    }
+    history.unshift({
+      id: Date.now(),
+      questId: item.qid,
+      kind: item.kind,
+      rarity: item.rarity,
+      xp: item.xp,
+      stats: normalizeStats(quests.find((q) => q.id === item.qid)?.stats ?? item.stats),
+      text: item.text,
+      description: item.description ?? quests.find((q) => q.id === item.qid)?.description ?? "",
+      acceptedAt: new Date().toISOString(),
+      endedAt: null,
+      status: "active",
+    });
+    offers = null;
+  }
+
+  /** @param {Quest} quest */
+  function acceptFromList(quest) {
+    if (spinning || (quest.kind === "odyssey" && !odysseyUnlocked) || activeByKind[quest.kind]?.questId === quest.id) return;
+    accept({
+      qid: quest.id,
+      text: quest.text,
+      description: quest.description ?? "",
+      kind: quest.kind,
+      rarity: quest.rarity,
+      xp: xpFor(quest.kind, quest.rarity),
+      stats: normalizeStats(quest.stats),
+    });
+  }
+
+  /* ---------- Aktive Quests ---------- */
+
+  /**
+   * @param {HistoryEntry} entry
+   * @param {QuestStatus} status
+   */
+  function finish(entry, status) {
+    if (entry.status !== "active") return;
+
+    const levelBefore = levelInfo(totalXpOf(history)).level;
+    const unlockedBefore = isUnlocked(history, levelBefore);
+
+    entry.status = status;
+    entry.endedAt = new Date().toISOString();
+
+    if (status === "abandoned") {
+      celebrate({
+        variant: "soft",
+        title: "That's okay.",
+        lines: ["Roll a new one whenever you're ready."],
+      });
+      return;
+    }
+
+    const lines = ["Quest completed."];
+    const levelAfter = levelInfo(totalXpOf(history)).level;
+    if (levelAfter > levelBefore) {
+      lines.push(`Level up! You are now level ${levelAfter}, ${titleFor(levelAfter)}.`);
+    }
+    if (!unlockedBefore && isUnlocked(history, levelAfter)) {
+      lines.push(`${KINDS.odyssey.label} quests unlocked. A new kind of quest is waiting.`);
+    }
+
+    // Einmalige Quests verschwinden nach dem Abschluss aus der Liste
+    const q = quests.find((x) => x.id === entry.questId);
+    if (q?.once) {
+      quests = quests.filter((x) => x.id !== q.id);
+      entry.oneTimeRemoved = true;
+      lines.push("One-time quest removed from your list.");
+    }
+
+    celebrate({ variant: "win", title: `+${entry.xp} XP`, lines });
+  }
+
+  /* ---------- Editor-Modus für den Quest Log ---------- */
+
+  /** @param {number} id */
+  function toggleLogEdit(id) {
+    logEditingId = logEditingId === id ? null : id;
+    confirmDeleteId = null;
+  }
+
+  /**
+   * @param {HistoryEntry} h
+   * @param {QuestStatus} status
+   */
+  function setStatus(h, status) {
+    if (status === "active" && history.some((x) => x.id !== h.id && x.kind === h.kind && x.status === "active")) return;
+    h.status = status;
+    if (status === "active") {
+      h.endedAt = null;
+    } else if (!h.endedAt) {
+      h.endedAt = new Date().toISOString();
+    }
+  }
+
+  /**
+   * @param {HistoryEntry} h
+   * @param {QuestKind} kind
+   */
+  function setLogKind(h, kind) {
+    if (!KINDS[kind] || (h.status === "active" && history.some((x) => x.id !== h.id && x.kind === kind && x.status === "active"))) return;
+    h.kind = kind;
+    h.xp = xpFor(h.kind, h.rarity);
+  }
+
+  /**
+   * @param {HistoryEntry} h
+   * @param {Rarity} rarity
+   */
+  function setLogRarity(h, rarity) {
+    if (!RARITIES[rarity]) return;
+    h.rarity = rarity;
+    h.xp = xpFor(h.kind, h.rarity);
+  }
+
+  /** @param {number} id */
+  function deleteEntry(id) {
+    history = history.filter((x) => x.id !== id);
+    confirmDeleteId = null;
+    logEditingId = null;
+  }
+
+  /* ---------- KI: Ideen und Bewertung ---------- */
+
+  $effect(() => {
+    try {
+      localStorage.setItem(CTX_STORE, aiContext ? "1" : "0");
+      localStorage.setItem(INTEREST_STORE, ideaNote);
+    } catch {
+      // egal
+    }
+  });
+
+  function saveKey() {
+    const k = keyInput.trim();
+    if (!k.startsWith("sk-ant-")) {
+      keyError = "That doesn't look like an Anthropic API key. It should start with sk-ant-.";
+      return;
+    }
+    apiKey = k;
+    keyInput = "";
+    keyError = "";
+    showSettings = false;
+    try {
+      localStorage.setItem(KEY_STORE, k);
+    } catch {
+      // Key gilt dann nur bis zum Neuladen
+    }
+  }
+
+  function removeKey() {
+    apiKey = "";
+    keyInput = "";
+    keyError = "";
+    ideas = [];
+    aiError = "";
+    rateNote = "";
+    showSettings = false;
+    try {
+      localStorage.removeItem(KEY_STORE);
+    } catch {
+      // egal
+    }
+  }
+
+  // Schickt eine Anfrage an Claude und gibt den Antworttext zurück
+  /**
+   * @param {string} system
+   * @param {string} userText
+   */
+  async function askClaude(system, userText) {
+    let res;
+    try {
+      res = await fetch(API_URL, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": apiKey,
+          "anthropic-version": "2023-06-01",
+          "anthropic-dangerous-direct-browser-access": "true",
+        },
+        body: JSON.stringify({
+          model: AI_MODEL,
+          max_tokens: 2000,
+          system,
+          thinking: { type: "disabled" },
+          output_config: { effort: AI_EFFORT },
+          messages: [{ role: "user", content: userText }],
+        }),
+      });
+    } catch {
+      throw new Error("Could not reach the API. Check your internet connection.");
+    }
+
+    if (!res.ok) {
+      let detail = "";
+      try {
+        detail = (await res.json())?.error?.message ?? "";
+      } catch {
+        // keine Details verfügbar
+      }
+      if (res.status === 401) {
+        throw new Error("Your API key was rejected. Check it under Key & privacy.");
+      }
+      if (res.status === 429) {
+        throw new Error("Too many requests right now. Try again in a moment.");
+      }
+      throw new Error(detail ? `The API said: ${detail}` : `Request failed (${res.status}).`);
+    }
+
+    const data = await res.json();
+    if (data.stop_reason === "refusal") {
+      throw new Error("Claude declined this request. Try rewording it.");
+    }
+    const text = (/** @type {{type: string, text?: string}[]} */ (data.content ?? []))
+            .filter((b) => b.type === "text")
+            .map((b) => b.text)
+            .join("");
+    if (!text.trim()) throw new Error("Claude sent back an empty answer. Try again.");
+    return text;
+  }
+
+  /** @param {string} text */
+  function parseJson(text) {
+    const a = text.indexOf("{");
+    const b = text.lastIndexOf("}");
+    try {
+      if (a === -1 || b === -1) throw new Error();
+      return JSON.parse(text.slice(a, b + 1));
+    } catch {
+      throw new Error("Could not read Claude's answer. Try again.");
+    }
+  }
+
+  // Optionaler Kontext aus deinem Log
+  function contextText() {
+    const recent = history.slice(0, 15);
+    const doneTexts = recent.filter((h) => h.status === "completed").map((h) => h.text);
+    const dropped = recent.filter((h) => h.status === "abandoned").map((h) => h.text);
+    const parts = [];
+    if (aiContext && doneTexts.length) parts.push(`Recently completed: ${doneTexts.join("; ")}`);
+    if (aiContext && dropped.length) {
+      parts.push(`Recently abandoned (maybe too big or not appealing): ${dropped.join("; ")}`);
+    }
+    return parts.join("\n");
+  }
+
+  const KIND_GUIDE = {
+    side: "a Side Quest: a task completed today, within a few hours",
+    main: "a Main Quest: meaningful work requiring 3–7 days to complete, not just planning",
+    odyssey: "an Odyssey: a substantial sustained undertaking requiring at least 2 weeks of actual work; planning alone is not an Odyssey",
+  };
+
+  async function getIdeas() {
+    if (ideasLoading || !apiKey) return;
+    const kind = ideaKind;
+    ideasLoading = true;
+    aiError = "";
+    ideas = [];
+    try {
+      const system = [
+        "You help someone turn real life into a game. The game is called Questborn: the player collects real-world quests, completes them and levels up.",
+        "Reply with JSON only, no text before or after and no markdown, in exactly this shape:",
+        '{"quests":[{"text":"...","description":"...","rarity":"common|rare|epic|legendary|mythic","once":true,"stats":["focus"]}]}',
+        "Rules:",
+        "- text: one concrete action in English, starting with a verb, at most 90 characters, specific enough to start right away.",
+        "- description: a short, concrete explanation of what the quest involves and its duration.",
+        "- rarity: common = easy, rare = effort, epic = hard, legendary = exceptional, mythic = extraordinarily demanding and exceptionally rare. For side quests favor common and rare, with epic or above very rare; for main quests use the full spectrum; for odysseys favor rare, epic and legendary, with common rare. Vary ideas naturally; do not force one of each rarity.",
+        "- once: true if it is a one-off task (like booking an appointment), false if it can be repeated (like going for a walk).",
+        `- stats: one or more fitting real-life categories: ${statGuide}.`,
+        "- Respect the requested duration: side is completed today, main takes 3–7 days, and odyssey requires at least 2 weeks of sustained work. A short planning task is never a main quest or odyssey.",
+        "- Avoid existing quests and recent suggestions, including the same activity or goal reworded or made slightly harder. Each idea should explore a distinct activity or area of life.",
+        "- Use interests as a starting point, not a boundary: suggest accessible new skills, experiences and areas beyond what the player already does. Respect stated limits, resources and preferences; do not assume specialist equipment or prior experience.",
+        "- Be warm and encouraging, never pushy or shaming. Make the scope achievable for the requested duration.",
+      ].join("\n");
+
+      let user = `Give me 5 varied ideas for ${KIND_GUIDE[kind]}.`;
+      if (ideaNote.trim()) user += `\nAbout me and what I want: ${ideaNote.trim()}`;
+      if (ideaQuickNote.trim()) user += `\nFor this request: ${ideaQuickNote.trim()}`;
+      user += `\nI'm level ${lvl.level}.\n${ideaContext(quests, recentIdeas)}\n${contextText()}`;
+
+      const data = parseJson(await askClaude(system, user));
+      const existing = new Set([...quests.map((q) => q.text), ...recentIdeas].map(ideaKey));
+      ideas = (/** @type {{text?: string, description?: string, why?: string, rarity?: Rarity, once?: boolean, stats?: string[]}[]} */ (Array.isArray(data.quests) ? data.quests : []))
+              .map((x, i) => /** @type {Idea} */ ({
+                id: Date.now() + i,
+                text: String(x.text ?? "").trim().slice(0, 140),
+                description: String(x.description ?? x.why ?? "").trim().slice(0, 500),
+                kind,
+                rarity: RARITIES[x.rarity] ? x.rarity : "common",
+                once: x.once === true,
+                stats: normalizeStats(x.stats),
+                added: false,
+              }))
+              .filter((x) => {
+                const key = ideaKey(x.text);
+                if (!key || !x.stats.length || existing.has(key)) return false;
+                existing.add(key);
+                return true;
+              })
+              .slice(0, 6);
+      if (ideas.length) {
+        recentIdeas = rememberIdeas(recentIdeas, ideas.map((idea) => idea.text));
+        try { localStorage.setItem(IDEA_MEMORY_STORE, JSON.stringify(recentIdeas)); } catch { /* nur für diese Sitzung */ }
+      }
+      if (ideas.length === 0) {
+        aiError = "No new ideas this time. Try again or change your note.";
+      }
+    } catch (e) {
+      aiError = e.message;
+    }
+    ideasLoading = false;
+  }
+
+  /** @param {Idea} idea */
+  function addIdea(idea) {
+    if (idea.added) return;
+    quests.push({
+      id: Date.now() + Math.floor(Math.random() * 1000),
+      text: idea.text,
+      description: idea.description,
+      kind: idea.kind,
+      rarity: idea.rarity,
+      once: idea.once,
+      stats: normalizeStats(idea.stats),
+      draws: 0,
+    });
+    idea.added = true;
+  }
+
+  // Lässt Claude Art, Seltenheit und "one-time" für den getippten Text vorschlagen
+  async function rateIt() {
+    if (rateLoading || !apiKey || newText.trim() === "") return;
+    rateLoading = true;
+    rateNote = "";
+    try {
+      const system = [
+        "You classify quests for Questborn, a game where real-world tasks are quests.",
+        'Reply with JSON only, no text before or after and no markdown: {"kind":"side|main|odyssey","rarity":"common|rare|epic|legendary|mythic","once":true,"stats":["focus"],"why":"..."}',
+        `- stats: one or more fitting real-life categories: ${statGuide}.`,
+        "- kind: side = finished today; main = 3–7 days of work; odyssey = at least 2 weeks of sustained work. Planning alone is not an odyssey.",
+        "- rarity: how hard it feels. common = easy, rare = takes some effort, epic = hard, legendary = exceptional, mythic = extraordinarily demanding and exceptionally rare.",
+        "- once: true if it is a one-off task, false if it can be repeated.",
+        "- why: one short sentence, at most 15 words, explaining the rating.",
+      ].join("\n");
+      const data = parseJson(await askClaude(system, `Quest: ${newText.trim()}\nExplanation: ${newDescription.trim()}`));
+      if (KINDS[data.kind]) newKind = data.kind;
+      if (RARITIES[data.rarity]) newRarity = data.rarity;
+      if (typeof data.once === "boolean") newOnce = data.once;
+      newStats = normalizeStats(data.stats);
+      rateNote = String(data.why ?? "").trim().slice(0, 160) || "Rated.";
+    } catch (e) {
+      rateNote = e.message;
+    }
+    rateLoading = false;
+  }
+
+  async function rateQuick() {
+    if (!apiKey || quickLoading || !quickText.trim()) return;
+    const text = quickText.trim();
+    const note = quickNote.trim();
+    quickLoading = true;
+    quickRating = null;
+    quickError = "";
+    try {
+      const system = [
+        "Rate a real-life task the player already completed today for Questborn.",
+        'Return JSON only: {"rarity":"common|rare|epic|legendary|mythic","stats":["focus"],"why":"..."}.',
+        `Pick one or more relevant real-life categories: ${statGuide}.`,
+        "Consider both effort and personal circumstances without judgment. An everyday chore is normally common, but can be epic on a particularly difficult day. Legendary is exceptional; mythic is extraordinarily demanding and exceptionally rare. Do not assign XP; the game calculates it.",
+      ].join("\n");
+      const data = parseJson(await askClaude(system, `Completed task: ${text}\nCircumstances: ${note || "None provided"}`));
+      if (!RARITIES[data.rarity]) throw new Error("The rating was invalid. Please try again.");
+      const stats = normalizeStats(data.stats);
+      if (!stats.length) throw new Error("The rating did not include valid stats. Please try again.");
+      quickRating = { text, note, rarity: data.rarity, stats, why: String(data.why ?? "").slice(0, 160) };
+    } catch (e) {
+      quickError = e.message;
+    }
+    quickLoading = false;
+  }
+
+  function completeQuick() {
+    if (!quickRating || quickLoading) return;
+    const rating = quickRating;
+    quickRating = null;
+    const now = new Date().toISOString();
+    const entry = { id: Date.now() + Math.random(), text: rating.text, description: rating.note, quickCompleted: true, stats: rating.stats, kind: "side", rarity: rating.rarity, xp: xpFor("side", rating.rarity), acceptedAt: now, endedAt: null, status: "active" };
+    history.unshift(entry);
+    finish(history[0], "completed");
+    quickText = "";
+    quickNote = "";
+  }
+
+  async function classifyStats() {
+    if (!apiKey || statsLoading) return;
+    const targets = [...quests.map((q) => ({ source: "quest", id: q.id, text: q.text, stats: q.stats })), ...history.map((h) => ({ source: "history", id: h.id, text: h.text, note: h.quickCompleted ? h.description : h.note, stats: h.stats }))].filter((x) => !normalizeStats(x.stats).length);
+    if (!targets.length) { statsMessage = "All existing quests already have stats."; return; }
+    statsLoading = true;
+    statsMessage = "";
+    let updated = 0;
+    try {
+      for (let start = 0; start < targets.length; start += 20) {
+        const batch = targets.slice(start, start + 20);
+        const system = `Assign one or more relevant real-life stats to each quest. Valid stats: ${statGuide}. Return JSON only: {"items":[{"index":0,"stats":["focus"]}]}. Keep each index unchanged.`;
+        const data = parseJson(await askClaude(system, JSON.stringify(batch.map((x, index) => ({ index, text: x.text, note: x.note })))));
+        if (!Array.isArray(data.items)) throw new Error("Invalid stat classification response.");
+        for (const result of data.items) {
+          if (!Number.isInteger(result.index) || result.index < 0 || result.index >= batch.length) continue;
+          const target = batch[result.index];
+          const current = (target.source === "quest" ? quests : history).find((x) => x.id === target.id);
+          const stats = normalizeStats(result.stats);
+          if (current && current.text === target.text && !normalizeStats(current.stats).length && stats.length) {
+            current.stats = stats;
+            updated++;
+          }
+        }
+      }
+      statsMessage = `Assigned stats to ${updated} of ${targets.length} entries. Retry to classify any remaining entries.`;
+    } catch (e) {
+      statsMessage = `${updated} entries updated. ${e.message}`;
+    }
+    statsLoading = false;
+  }
+</script>
+
+{#snippet questStats(stats, completed = false)}
+  {@const selected = normalizeStats(stats)}
+  {@const gains = calculateRpgStats(1, Object.fromEntries(selected.map((key) => [key, 1])))}
+  {#if selected.length}
+    <div class="quest-stat-group" aria-label="Real-life stats">
+      <span class="quest-stat-label">Real life</span>
+      {#each selected as key}<span class="chip" title="Real-life stat"><span class="quest-stat-icon" aria-hidden="true">{statIcons[key]}</span><span>{STATS[key].label}</span></span>{/each}
+    </div>
+    <div class="quest-stat-group hero-group" aria-label="Hero attributes">
+      <span class="quest-stat-label">Hero</span>
+      {#each RPG_STAT_KEYS as key}
+        {#if gains[key] > 1}<span class="chip hero-chip" title={completed ? "Hero attribute gained from these real-life stats (excluding level gains)" : "Potential hero attribute gain on completion (excluding level gains)"}><span class="quest-stat-icon" aria-hidden="true">{rpgStats[key].icon}</span><span>+{gains[key] - 1} {rpgStats[key].label}</span></span>{/if}
+      {/each}
+    </div>
+  {/if}
+{/snippet}
+
+<main>
+  <header>
+    <p class="eyebrow">⚔ roll a quest, level up your life</p>
+    <h1>Questborn</h1>
+  </header>
+  <!-- Charakter -->
+  <section class="char">
+    <div class="lvl" aria-label="Level {lvl.level}">
+      <svg viewBox="0 0 100 100" aria-hidden="true"><text x="50" y="50" text-anchor="middle" dominant-baseline="central">{lvl.level}</text></svg>
+    </div>
+    <div class="char-main">
+      <p class="char-title">{titleFor(lvl.level)}</p>
+      <div
+              class="bar"
+              role="progressbar"
+              aria-label="XP to next level"
+              aria-valuemin="0"
+              aria-valuemax={lvl.need}
+              aria-valuenow={lvl.into}
+      >
+        <div class="fill" style="width: {Math.min(100, (lvl.into / lvl.need) * 100)}%"></div>
+      </div>
+      <p class="char-meta">
+        <span>Level {lvl.level}: {lvl.into} / {lvl.need} XP</span>
+        <span>⚡ {done.side} &nbsp;⚔ {done.main} &nbsp;⛰ {done.odyssey} done</span>
+      </p>
+    </div>
+  </section>
+
+  <div class="dashboard">
+  <aside class="dashboard-side">
+  <section class="block stats-panel">
+    <h3 class="sec-title">✦ Your character</h3>
+    <p class="blurb">Completed quests build real-life stats. Each selected stat gains one point.</p>
+    <h4 class="stat-heading">🌱 Real Life Stats</h4>
+    <div class="stat-grid">
+      {#each ["fitness", "focus", "social", "learning"] as key}
+        <div class="stat-card" title={STATS[key].description}>
+          <span class="stat-icon" aria-hidden="true">{statIcons[key]}</span>
+          <span>{STATS[key].label}</span><strong>{characterStats[key]}</strong>
+        </div>
+      {/each}
+    </div>
+    <h4 class="stat-heading hero-heading">⚔ Hero Attributes</h4>
+    <p class="blurb">Your level and real-life progress shape your hero. Equipment bonuses can be added later.</p>
+    <div class="stat-grid hero-grid">
+      {#each RPG_STAT_KEYS as key}
+        <div class="stat-card" title={rpgStats[key].source}>
+          <span class="stat-icon" aria-hidden="true">{rpgStats[key].icon}</span>
+          <span>{rpgStats[key].label}<small>{rpgStats[key].source}</small></span><strong>{heroStats[key]}</strong>
+        </div>
+      {/each}
+    </div>
+    <button class="btn small" onclick={classifyStats} disabled={!apiKey || statsLoading}>{statsLoading ? "Assigning stats..." : "✨ Assign stats to existing quests & log"}</button>
+    <p class="small-hint left">Old stats are carried over automatically. This sends unclassified quest and log titles and notes to Anthropic; existing stats are not overwritten.</p>
+    {#if statsMessage}<p class="small-hint left" role="status">{statsMessage}</p>{/if}
+  </section>
+
+  <section class="block">
+    <h3 class="sec-title">Already did it?</h3>
+    <p class="blurb">Choose an everyday task or enter a one-off accomplishment. Claude considers your circumstances before awarding XP.</p>
+    <div class="filters">
+      {#each dailyTasks as task}
+        <button class="chipbtn" onclick={() => { quickText = task; quickRating = null; }}>{task}</button>
+      {/each}
+    </div>
+    <div class="add">
+      <input aria-label="Completed task" bind:value={quickText} oninput={() => (quickRating = null)} placeholder="What did you accomplish today?" />
+    </div>
+    <textarea aria-label="Circumstances" bind:value={quickNote} oninput={() => (quickRating = null)} placeholder="Optional: What made this difficult today?"></textarea>
+    <div class="row-actions">
+      <button class="btn" onclick={rateQuick} disabled={!apiKey || quickLoading || !quickText.trim()}>{quickLoading ? "Rating..." : "✨ Ask AI to rate"}</button>
+      {#if !apiKey}<span class="small-hint">Add an API key in Quest ideas first.</span>{/if}
+    </div>
+    {#if quickError}<p class="error">{quickError}</p>{/if}
+    {#if quickRating && quickRating.text === quickText.trim() && quickRating.note === quickNote.trim()}
+      <p>{RARITIES[quickRating.rarity].label} · +{xpFor("side", quickRating.rarity)} XP — {quickRating.why}</p>
+      <button class="btn success" onclick={completeQuick}>✓ Complete and collect</button>
+    {/if}
+  </section>
+
+  </aside>
+  <div class="dashboard-center">
+  {#if celebration}
+    <div class="celebrate {celebration.variant}" role="status">
+      <button
+              class="icon close"
+              aria-label="Dismiss"
+              onclick={() => (celebration = null)}>✕</button
+      >
+      <p class="cel-title">{celebration.title}</p>
+      {#each celebration.lines as line}
+        <p class="cel-line">{line}</p>
+      {/each}
+    </div>
+  {/if}
+
+  <!-- Aktive Quests -->
+  <section class="block">
+    <h3 class="sec-title">Active quests</h3>
+
+    {#if activeList.length === 0}
+      <p class="hint">Nothing in progress. Roll a quest below.</p>
+    {/if}
+
+    {#each activeList as a (a.id)}
+      <div
+              class="tl-card qcard"
+              class:mythic={a.rarity === "mythic"}
+              style="--rc: {RARITIES[a.rarity].color}"
+      >
+        <div class="quest-heading">
+          <span class="quest-kind" title={KINDS[a.kind].label}>{KINDS[a.kind].icon} {KINDS[a.kind].short}</span>
+          <span class="rarity-label">{RARITIES[a.rarity].label}</span>
+          <span class="quest-xp" aria-label={`${a.xp} XP on completion`}><span aria-hidden="true">✦ XP</span> {a.xp}</span>
+        </div>
+        <p class="tl-title">{a.text}</p>
+        {#if a.description}<p class="tl-meta">{a.description}</p>{/if}
+        <div class="chips small">{@render questStats(a.stats)}</div>
+        <p class="date">
+          Accepted {fmt(a.acceptedAt)}{#if a.kind !== "side"}, day {dayNum(a.acceptedAt)}{/if}
+        </p>
+        <div class="actions">
+          <button class="btn success" onclick={() => finish(a, "completed")}>
+            ✓ Complete
+          </button>
+          <button class="btn danger" onclick={() => finish(a, "abandoned")}>
+            Abandon
+          </button>
+        </div>
+      </div>
+    {/each}
+  </section>
+
+  <!-- Rollen -->
+  <section class="block">
+    <h3 class="sec-title">Roll a quest</h3>
+
+    <div class="tabs" role="tablist">
+      {#each KIND_KEYS as k}
+        <button
+                class="tab"
+                class:sel={rollKind === k}
+                class:locked={k === "odyssey" && !odysseyUnlocked}
+                role="tab"
+                aria-selected={rollKind === k}
+                onclick={() => (rollKind = k)}
+        >
+          {k === "odyssey" && !odysseyUnlocked ? "🔒" : KINDS[k].icon}
+          {KINDS[k].short}
+        </button>
+      {/each}
+    </div>
+
+    {#if lockedSel}
+      <div class="lock">
+        <p class="lock-title">{KINDS.odyssey.label} is locked</p>
+        <p class="blurb">
+          {KINDS.odyssey.blurb} Finish some smaller quests first to unlock it.
+        </p>
+        <ul>
+          {#each reqs as r}
+            <li class:ok={r.have >= r.need}>
+              <span>{r.have >= r.need ? "✓" : "○"} {r.label}</span>
+              <span class="count">{Math.min(r.have, r.need)} / {r.need}</span>
+            </li>
+          {/each}
+        </ul>
+      </div>
+    {:else}
+      <p class="blurb">{KINDS[rollKind].blurb}</p>
+
+      <button
+              class="btn primary roll"
+              onclick={roll}
+              disabled={available.length === 0 || spinning || !!offers}
+      >
+        {spinning
+                ? "Fate is deciding..."
+                : offers
+                        ? "Choose an option below"
+                        : `🎲 Roll a ${KINDS[rollKind].label}`}
+      </button>
+
+      {#if !offers && !spinning}
+        {#if kindQuests.length === 0}
+          <p class="small-hint">
+            No {KINDS[rollKind].label} on your list yet. Add one under "My quest list".
+          </p>
+        {:else if available.length === 0}
+          <p class="small-hint">Nothing else to offer right now.</p>
+        {/if}
+      {/if}
+    {/if}
+  </section>
+
+  <!-- Angebotene Quests -->
+  {#if offers || spinning}
+    <section class="block">
+      {#if offers}
+        <h3 class="sec-title">Your options: {KINDS[offers.kind].label}</h3>
+      {/if}
+
+      {#each offers?.items ?? [] as item (item.qid)}
+        <div
+                class="tl-card qcard"
+                class:mythic={item.rarity === "mythic"}
+                style="--rc: {RARITIES[item.rarity].color}"
+        >
+          <div class="quest-heading">
+            <span class="quest-kind" title={KINDS[item.kind].label}>{KINDS[item.kind].icon} {KINDS[item.kind].short}</span>
+            <span class="rarity-label">{RARITIES[item.rarity].label}</span>
+            <span class="quest-xp" aria-label={`${item.xp} XP on completion`}><span aria-hidden="true">✦ XP</span> {item.xp}</span>
+          </div>
+          <p class="tl-title">{item.text}</p>
+          {#if item.description}<p class="tl-meta">{item.description}</p>{/if}
+          <div class="chips small">{@render questStats(item.stats)}</div>
+          <div class="actions">
+            <button
+                    class="btn success"
+                    onclick={() => accept(item)}
+                    disabled={spinning}
+            >
+              Accept quest
+            </button>
+          </div>
+        </div>
+      {/each}
+
+      {#if spinning}
+        <div class="slot">
+          <h2>{display}</h2>
+        </div>
+      {/if}
+
+      {#if offers && !spinning}
+        <div class="offer-actions">
+          {#if offers.items.length < MAX_OFFERS}
+            <button class="btn" onclick={drawAnother} disabled={moreAvailable === 0}>
+              🎲 Show another option ({MAX_OFFERS - offers.items.length} left)
+            </button>
+          {/if}
+          <button class="btn ghost" onclick={dismissOffers}>Not now</button>
+        </div>
+        {#if activeByKind[offers.kind]}
+          <p class="small-hint">
+            Accepting replaces your current {KINDS[offers.kind].label}, which will be marked abandoned.
+          </p>
+        {/if}
+      {/if}
+    </section>
+  {/if}
+
+  <!-- Quest erstellen -->
+  <button
+          class="btn toggle"
+          onclick={() => (addOpen = !addOpen)}
+          disabled={spinning}
+          aria-expanded={addOpen}
+  >
+    {addOpen ? "Hide new quest ▲" : "＋ Add a quest ▼"}
+  </button>
+
+  {#if addOpen}
+    <section class="list">
+      <div class="add">
+        <input
+                bind:value={newText}
+                aria-label="Quest title"
+                placeholder="Quest title..."
+        />
+        <button class="btn" onclick={addQuest}>Add</button>
+      </div>
+      <textarea bind:value={newDescription} aria-label="Quest explanation" placeholder="Explain what this quest involves..."></textarea>
+
+      <div class="add-opts">
+        <label>
+          <span class="lbl">Type</span>
+          <select bind:value={newKind}>
+            {#each KIND_KEYS as k}
+              <option value={k}>{KINDS[k].icon} {KINDS[k].label}</option>
+            {/each}
+          </select>
+        </label>
+        <label>
+          <span class="lbl">Rarity</span>
+          <select bind:value={newRarity}>
+            {#each RARITY_KEYS as r}
+              <option value={r}>{RARITIES[r].label}</option>
+            {/each}
+          </select>
+        </label>
+        <label class="check" title="Removed from the list once completed">
+          <input type="checkbox" bind:checked={newOnce} />
+          One-time
+        </label>
+        <span class="reward">Reward: {xpFor(newKind, newRarity)} XP</span>
+        <button
+                class="btn small"
+                onclick={rateIt}
+                disabled={!apiKey || rateLoading || newText.trim() === ""}
+                title={apiKey
+            ? "Let Claude suggest type, rarity and one-time"
+            : "Add your API key under Quest ideas first"}
+        >
+          {rateLoading ? "Rating..." : "✨ Rate it"}
+        </button>
+      </div>
+      <p class="small-hint left">
+        Rarity is how hard it feels. Harder quests are rarer to roll and give more XP.
+      </p>
+      <details class="stat-picker">
+        <summary>Quest stats ({newStats.length} selected)</summary>
+        <div class="filters" aria-label="Quest stats">
+          {#each STAT_KEYS as key}
+            <button type="button" class="chipbtn" class:sel={newStats.includes(key)} aria-pressed={newStats.includes(key)} title={STATS[key].description} onclick={() => newStats = newStats.includes(key) ? newStats.filter((item) => item !== key) : [...newStats, key]}>{statIcons[key]} {STATS[key].label}</button>
+          {/each}
+        </div>
+        <p class="small-hint left">Hero attributes are derived from these real-life stats.</p>
+      </details>
+      {#if rateNote}
+        <p class="small-hint left">✨ {rateNote}</p>
+      {/if}
+    </section>
+  {/if}
+
+  <button class="btn toggle" onclick={() => (listOpen = !listOpen)} disabled={spinning} aria-expanded={listOpen}>
+    {listOpen ? "Hide list ▲" : `My quest list (${quests.length}) ▼`}
+  </button>
+  {#if listOpen}
+    <section class="list">
+
+      <div class="filters">
+        {#each ["all", ...KIND_KEYS] as f}
+          <button
+                  class="chipbtn"
+                  class:sel={listFilter === f}
+                  onclick={() => (listFilter = f)}
+          >
+            {f === "all" ? "All" : `${KINDS[f].icon} ${KINDS[f].short}`}
+            ({f === "all" ? quests.length : quests.filter((q) => q.kind === f).length})
+          </button>
+        {/each}
+      </div>
+
+      {#if visibleQuests.length === 0}
+        <p class="hint">Nothing here yet.</p>
+      {/if}
+
+      <ul>
+        {#each visibleQuests as q (q.id)}
+          <li class:mythic={q.rarity === "mythic"} style="--rc: {RARITIES[q.rarity].color}">
+            {#if editingId === q.id}
+              <div class="edit">
+                <input
+                        use:focusEl
+                        bind:value={editText}
+                        onkeydown={(e) => {
+                    if (e.key === "Enter") saveEdit(q);
+                    if (e.key === "Escape") cancelEdit();
+                  }}
+                />
+                <textarea bind:value={editDescription} aria-label="Quest explanation" placeholder="Explain what this quest involves..."></textarea>
+                <div class="fields">
+                  <label>
+                    <span class="lbl">Quest type</span>
+                    <select bind:value={editKind}>
+                      {#each KIND_KEYS as k}
+                        <option value={k}>{KINDS[k].icon} {KINDS[k].label}</option>
+                      {/each}
+                    </select>
+                  </label>
+                  <label>
+                    <span class="lbl">Rarity</span>
+                    <select bind:value={editRarity}>
+                      {#each RARITY_KEYS as r}
+                        <option value={r}>{RARITIES[r].label}</option>
+                      {/each}
+                    </select>
+                  </label>
+                </div>
+                <details class="stat-picker edit-stats">
+                  <summary>Quest stats ({editStats.length} selected)</summary>
+                  <div class="filters" aria-label="Quest stats">
+                    {#each STAT_KEYS as key}
+                      <button type="button" class="chipbtn" class:sel={editStats.includes(key)} aria-pressed={editStats.includes(key)} title={STATS[key].description} onclick={() => editStats = editStats.includes(key) ? editStats.filter((item) => item !== key) : [...editStats, key]}>{statIcons[key]} {STATS[key].label}</button>
+                    {/each}
+                  </div>
+                  <p class="small-hint left">Hero attributes are derived from these real-life stats.</p>
+                </details>
+                <button class="btn small" onclick={() => saveEdit(q)}>Save</button>
+                <button class="btn small" onclick={cancelEdit}>Cancel</button>
+              </div>
+            {:else}
+              <div class="quest-heading">
+                <span class="quest-kind" title={KINDS[q.kind].label}>{KINDS[q.kind].icon} {KINDS[q.kind].short}</span>
+                <span class="rarity-label">{RARITIES[q.rarity].label}</span>
+                <span class="quest-xp" aria-label={`${xpFor(q.kind, q.rarity)} XP`}><span aria-hidden="true">✦ XP</span> {xpFor(q.kind, q.rarity)}</span>
+              </div>
+              <span class="text">
+                {q.text}
+              </span>
+              {#if q.description}<p class="quest-description">{q.description}</p>{/if}
+              <div class="quest-footer">
+              <div class="chips small">
+                {@render questStats(q.stats)}
+              </div>
+              <div class="icons">
+                <button
+                        class="icon accept-icon"
+                        onclick={() => acceptFromList(q)}
+                        disabled={spinning || (q.kind === "odyssey" && !odysseyUnlocked) || activeByKind[q.kind]?.questId === q.id}
+                        title={q.kind === "odyssey" && !odysseyUnlocked ? "Odyssey locked" : activeByKind[q.kind]?.questId === q.id ? "Already active" : activeByKind[q.kind] ? `Accept (replaces current ${KINDS[q.kind].label})` : "Accept quest"}
+                        aria-label={q.kind === "odyssey" && !odysseyUnlocked ? "Odyssey locked" : activeByKind[q.kind]?.questId === q.id ? "Already active" : activeByKind[q.kind] ? `Accept quest (replaces current ${KINDS[q.kind].label})` : "Accept quest"}>✓</button
+                >
+                <button
+                        class="icon once-icon"
+                        class:on={q.once}
+                        title={q.once
+                    ? "One-time: removed after completion (click to make recurring)"
+                    : "Mark as one-time"}
+                        aria-label="Toggle one-time quest"
+                        onclick={() => toggleOnce(q)}>1×</button
+                >
+                <button
+                        class="icon edit-icon"
+                        title="Edit"
+                        aria-label="Edit quest"
+                        onclick={() => startEdit(q)}>✎</button
+                >
+                <button
+                        class="icon remove-icon"
+                        title="Delete"
+                        aria-label="Delete quest"
+                        onclick={() => removeQuest(q.id)}>✕</button
+                >
+              </div>
+              </div>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    </section>
+  {/if}
+
+  <!-- Quest-Ideen von der KI -->
+  <button class="btn toggle" onclick={() => (ideasOpen = !ideasOpen)}>
+    {ideasOpen ? "Hide ideas ▲" : "✨ Quest ideas ▼"}
+  </button>
+
+  {#if ideasOpen}
+    <section class="ideas">
+      <label class="preference-label" for="idea-preferences">Your interests, goals & comfort zone</label>
+      <textarea id="idea-preferences" bind:value={ideaNote} placeholder="Tell the AI what you enjoy, your goals, and how far outside your comfort zone to go..."></textarea>
+      <p class="small-hint left">Saved in this browser and included with every idea request. Update it whenever you like.</p>
+      <p class="small-hint left">Your quest list and recent AI suggestions are sent with idea requests to avoid repeats. Suggestions are remembered in this browser.</p>
+      {#if !apiKey || showSettings}
+        <div class="settings">
+          <p class="blurb">
+            Questborn can ask Claude for quest ideas and rate your own. For that it needs your personal API key from platform.claude.com (under API keys). A request costs only a fraction of a cent.
+          </p>
+          <div class="add">
+            <input
+                    type="password"
+                    autocomplete="off"
+                    bind:value={keyInput}
+                    placeholder="sk-ant-..."
+                    onkeydown={(e) => e.key === "Enter" && saveKey()}
+            />
+            <button class="btn" onclick={saveKey}>Save key</button>
+          </div>
+          {#if keyError}
+            <p class="error">{keyError}</p>
+          {/if}
+          <label class="check">
+            <input type="checkbox" bind:checked={aiContext} />
+            Also share my recent quest log so ideas fit me
+          </label>
+          <p class="small-hint left">
+            The key is stored only in this browser, never in the code. Idea requests send your interests and quest list to Anthropic to avoid duplicates; your recent log is only shared if switched on. Ratings send the task and any circumstances you enter.
+          </p>
+          {#if apiKey}
+            <div class="row-actions">
+              <button class="btn small ghost" onclick={() => (showSettings = false)}>Back</button>
+              <button class="btn small danger" onclick={removeKey}>Remove key</button>
+            </div>
+          {/if}
+        </div>
+      {:else}
+        <div class="add-opts">
+          <label>
+            <span class="lbl">Type</span>
+            <select bind:value={ideaKind}>
+              {#each KIND_KEYS as k}
+                <option value={k}>{KINDS[k].icon} {KINDS[k].label}</option>
+              {/each}
+            </select>
+          </label>
+        </div>
+
+        <div class="add idea-form">
+          <input aria-label="Quick idea for this request" bind:value={ideaQuickNote} placeholder="Optional quick idea, e.g. something with music" />
+          <button class="btn primary" onclick={getIdeas} disabled={ideasLoading}>
+            {ideasLoading ? "Thinking..." : "✨ Get ideas"}
+          </button>
+        </div>
+
+        {#if aiError}
+          <p class="error">{aiError}</p>
+        {/if}
+
+        {#each ideas as idea (idea.id)}
+          <div
+                  class="idea"
+                  class:added={idea.added}
+                  style="--rc: {RARITIES[idea.rarity].color}"
+          >
+            <p class="idea-text">{idea.text}</p>
+            {#if idea.description}
+              <p class="idea-why">{idea.description}</p>
+            {/if}
+            <div class="idea-row">
+              <select
+                      bind:value={idea.rarity}
+                      disabled={idea.added}
+                      aria-label="Rarity"
+              >
+                {#each RARITY_KEYS as r}
+                  <option value={r}>{RARITIES[r].label}</option>
+                {/each}
+              </select>
+              <span class="chip xp">{xpFor(idea.kind, idea.rarity)} XP</span>
+              <label class="check">
+                <input type="checkbox" bind:checked={idea.once} disabled={idea.added} />
+                One-time
+              </label>
+              <button
+                      class="btn small success"
+                      onclick={() => addIdea(idea)}
+                      disabled={idea.added}
+              >
+                {idea.added ? "✓ Added" : "Add"}
+              </button>
+            </div>
+          </div>
+        {/each}
+
+        <button class="btn small ghost" onclick={() => (showSettings = true)}>
+          ⚙ Key & privacy
+        </button>
+      {/if}
+    </section>
+  {/if}
+
+  </div>
+  <!-- Quest Log -->
+  <section class="timeline">
+    <div class="tl-head">
+      <h3>Quest log</h3>
+    </div>
+
+    {#if history.length === 0}
+      <p class="hint">Your journey starts with the first accepted quest.</p>
+    {:else}
+      <p class="log-hint">Completed quests add to each folder's stats. Week and month exclude newer folders.</p>
+      {#each logGroups as group (group.label)}
+      <details class="log-folder" open={group.label === "Today" || group.entries.some((entry) => entry.id === logEditingId)}>
+        <summary><span>✦ {group.label}</span><span class="folder-count">{group.entries.length} quests</span></summary>
+        <div class="folder-stats" aria-label={`${group.label} completed quest stat gains`}>
+          {#each STAT_KEYS as key}
+            <span title={STATS[key].label}>{statIcons[key]} +{group.stats[key]} <span>{STATS[key].label}</span></span>
+          {/each}
+        </div>
+        {#if group.entries.length === 0}
+          <p class="small-hint left">No quests in this folder yet.</p>
+        {:else}
+      <ul class="tl">
+        {#each group.entries as h (h.id)}
+          <li class={h.status} style="--rc: {RARITIES[h.rarity].color}">
+            <span class="dot"></span>
+
+            {#if logEditingId === h.id}
+              <div class="tl-card editing">
+                <input
+                        bind:value={h.text}
+                        onblur={() => {
+                    if (h.text.trim() === "") h.text = "Untitled quest";
+                  }}
+                />
+                <textarea aria-label="Quest explanation" bind:value={h.description} placeholder="Quest explanation..."></textarea>
+                {#if !h.quickCompleted}<textarea aria-label="Completion note" bind:value={h.note} placeholder="Completion note..."></textarea>{/if}
+
+                <div class="fields">
+                  <label>
+                    <span class="lbl">Quest type</span>
+                    <select aria-label="Quest type" value={h.kind} onchange={(e) => setLogKind(h, e.currentTarget.value)}>
+                      {#each KIND_KEYS as k}
+                        <option value={k} disabled={h.status === "active" && history.some((x) => x.id !== h.id && x.kind === k && x.status === "active")}>{KINDS[k].icon} {KINDS[k].label}</option>
+                      {/each}
+                    </select>
+                  </label>
+                  <label>
+                    <span class="lbl">Status</span>
+                    <select
+                            value={h.status}
+                            onchange={(e) => setStatus(h, e.currentTarget.value)}
+                    >
+                      <option value="active" disabled={history.some((x) => x.id !== h.id && x.kind === h.kind && x.status === "active")}>In progress</option>
+                      <option value="completed">Completed</option>
+                      <option value="abandoned">Abandoned</option>
+                    </select>
+                  </label>
+
+                  <label>
+                    <span class="lbl">Accepted</span>
+                    <input
+                            type="date"
+                            value={toDateInput(h.acceptedAt)}
+                            onchange={(e) => {
+                        if (e.currentTarget.value)
+                          h.acceptedAt = fromDateInput(e.currentTarget.value);
+                      }}
+                    />
+                  </label>
+
+                  {#if h.status !== "active"}
+                    <label>
+                      <span class="lbl">
+                        {h.status === "completed" ? "Completed" : "Abandoned"}
+                      </span>
+                      <input
+                              type="date"
+                              value={toDateInput(h.endedAt)}
+                              onchange={(e) => {
+                          if (e.currentTarget.value)
+                            h.endedAt = fromDateInput(e.currentTarget.value);
+                        }}
+                      />
+                    </label>
+                  {/if}
+
+                  <label>
+                    <span class="lbl">Rarity</span>
+                    <select aria-label="Rarity" value={h.rarity} onchange={(e) => setLogRarity(h, e.currentTarget.value)}>
+                      {#each RARITY_KEYS as r}
+                        <option value={r}>{RARITIES[r].label}</option>
+                      {/each}
+                    </select>
+                  </label>
+                </div>
+
+                <div class="row-actions">
+                  <button class="btn small" onclick={() => toggleLogEdit(h.id)}>✓ Done</button>
+                  {#if confirmDeleteId === h.id}
+                    <span class="confirm-text">
+                      Delete this entry for good? Its XP goes with it.
+                    </span>
+                    <button class="btn small danger" onclick={() => deleteEntry(h.id)}>
+                      Yes, delete
+                    </button>
+                    <button class="btn small" onclick={() => (confirmDeleteId = null)}>
+                      Keep
+                    </button>
+                  {:else}
+                    <button class="btn small danger" onclick={() => (confirmDeleteId = h.id)}>
+                      🗑 Delete entry
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            {:else}
+              <div class="tl-card" class:mythic={h.rarity === "mythic"}>
+                <div class="quest-heading">
+                  <span class="quest-kind" title={KINDS[h.kind].label}>{KINDS[h.kind].icon} {KINDS[h.kind].short}</span>
+                  <span class="rarity-label">{RARITIES[h.rarity].label}</span>
+                  <span class="quest-xp" class:dim={h.status !== "completed"} aria-label={`${h.xp} XP${h.status === "completed" ? " earned" : " not earned"}`}><span aria-hidden="true">✦ XP</span> {h.xp}</span>
+                </div>
+                <p class="tl-title">{h.text}</p>
+                {#if h.description}<p class="tl-meta">{h.description}</p>{/if}
+                {#if h.note}<p class="tl-meta">{h.note}</p>{/if}
+                <div class="chips small">
+                  {@render questStats(h.stats, h.status === "completed")}
+                </div>
+                <div class="log-footer">
+                <div class="log-dates">
+                  <span>{h.status === "active" ? `In progress · Accepted ${logDate(h.acceptedAt)}` : `${statusLabel[h.status]} on ${logDate(h.endedAt)}`}</span>
+                  <details>
+                  <summary title="Show or hide timestamps" aria-label="Show or hide timestamps"><span class="date-toggle" aria-hidden="true"></span></summary>
+                  <div class="date-details">
+                    <div>Accepted: {logDate(h.acceptedAt, true)}</div>
+                    {#if h.status !== "active"}<div>{statusLabel[h.status]}: {logDate(h.endedAt, true)}</div>{/if}
+                  </div>
+                  </details>
+                </div>
+                <div class="log-actions"><button class="icon edit-icon" disabled={spinning} onclick={() => toggleLogEdit(h.id)} title="Edit" aria-label={`Edit ${h.text}`}>✎</button></div>
+                </div>
+              </div>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+        {/if}
+      </details>
+      {/each}
+    {/if}
+  </section>
+  </div>
+</main>
+
+<style>
+  /* Globales Layout, überschreibt die Starter-Styles */
+  :global(body) {
+    margin: 0;
+    min-height: 100vh;
+    display: block;
+    background: radial-gradient(circle at 20% 0%, #2a1b4d 0%, #14141f 45%, #0d0d14 100%) fixed;
+    color: #ececf4;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  :global(#app) {
+    max-width: none;
+    width: auto;
+    margin: 0;
+    padding: 0;
+    border: none;
+    display: block;
+    text-align: left;
+  }
+
+  main {
+    max-width: 1800px;
+    margin: 0 auto;
+    padding: 2rem clamp(1rem, 3vw, 3rem) 4rem;
+  }
+  .dashboard {
+    display: grid;
+    grid-template-columns: minmax(240px, 1fr) minmax(400px, 1.5fr) minmax(240px, 1fr);
+    gap: clamp(1.2rem, 2.5vw, 2.5rem);
+    align-items: start;
+  }
+  .dashboard > * { min-width: 0; }
+  .dashboard .timeline { margin-top: 1.6rem; }
+  .dashboard-side .block + .block { margin-top: 1.6rem; }
+  .dashboard-side .row-actions { margin-top: 0.8rem; }
+  .dashboard-side textarea { display: block; margin-top: 0.8rem; }
+  .dashboard-side .filters + .add { margin-top: 0.8rem; }
+  .dashboard-side p:not(.blurb):not(.small-hint) { margin: 0.8rem 0; }
+  .stat-heading { margin: 1.2rem 0 0.65rem; padding: 0.65rem 0.8rem; border: 1px solid rgba(167, 139, 250, 0.55); border-left: 3px solid #c4a4ff; border-radius: 8px; background: linear-gradient(90deg, rgba(167, 139, 250, 0.25), rgba(167, 139, 250, 0.03)); box-shadow: 0 0 16px rgba(167, 139, 250, 0.12); font-size: 0.95rem; font-weight: 800; color: #f0e2ff; letter-spacing: 0.05em; text-transform: uppercase; }
+  .hero-heading { border-color: rgba(255, 216, 107, 0.55); border-left-color: #ffd86b; background: linear-gradient(90deg, rgba(255, 216, 107, 0.2), rgba(255, 216, 107, 0.03)); box-shadow: 0 0 16px rgba(255, 216, 107, 0.1); color: #ffe9ab; }
+  .stat-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.5rem; }
+  .stat-card { display: flex; align-items: center; gap: 0.45rem; min-width: 0; padding: 0.65rem; border: 1px solid rgba(167, 139, 250, 0.3); border-radius: 10px; background: linear-gradient(135deg, rgba(167, 139, 250, 0.14), rgba(255, 255, 255, 0.03)); font-size: 0.82rem; }
+  .hero-grid .stat-card { border-color: rgba(255, 216, 107, 0.3); background: linear-gradient(135deg, rgba(255, 216, 107, 0.11), rgba(255, 255, 255, 0.03)); }
+  .stat-icon { font-size: 1.2rem; }
+  .stat-card > span:not(.stat-icon) { font-weight: 800; }
+  .stat-card strong { margin-left: auto; color: #ffd86b; font-size: 1.1rem; }
+  .stat-card small { display: block; opacity: 0.6; font-size: 0.65rem; font-weight: 400; }
+  .stat-picker { margin: 0.8rem 0; }
+  .stats-panel > button { margin-top: 0.8rem; }
+  .stat-picker summary { cursor: pointer; font-size: 0.85rem; color: #e0c4ff; }
+  .stat-picker .filters { margin-top: 0.5rem; }
+  .hero-chip { color: #ffd86b; border-color: rgba(255, 216, 107, 0.3); }
+  .quest-stat-group { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; }
+  .quest-stat-group .chip { gap: 0.3rem; line-height: 1; padding: 0.3rem 0.55rem; }
+  .quest-stat-icon { display: inline-flex; align-items: center; justify-content: center; line-height: 1; }
+  .quest-stat-label { color: #d3b9ff; font-size: 0.65rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+  .hero-group .quest-stat-label { color: #ffd86b; }
+  @media (max-width: 1050px) {
+    .dashboard { grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); }
+    .timeline { grid-column: 1 / -1; }
+  }
+  @media (max-width: 680px) {
+    main { padding: 2rem 1rem 4rem; }
+    .dashboard { display: flex; flex-direction: column; gap: 0; }
+    .dashboard > * { width: 100%; }
+  }
+
+  button:focus-visible,
+  select:focus-visible {
+    outline: 2px solid #a78bfa;
+    outline-offset: 2px;
+  }
+
+  /* Titel */
+  header {
+    text-align: center;
+    margin-bottom: 1.5rem;
+  }
+  .eyebrow {
+    margin: 0;
+    font-size: 0.8rem;
+    letter-spacing: 0.25em;
+    text-transform: uppercase;
+    opacity: 0.6;
+  }
+  h1 {
+    margin: 0.3rem 0 0;
+    padding-bottom: 0.15em;
+    font-size: 3.5rem;
+    font-weight: 800;
+    line-height: 1.25;
+    letter-spacing: 0.02em;
+    background: linear-gradient(90deg, #ffd86b, #ff7eb3 50%, #a78bfa);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    filter: drop-shadow(0 0 18px rgba(167, 139, 250, 0.45));
+  }
+
+  .hint {
+    text-align: center;
+    opacity: 0.65;
+  }
+  .small-hint {
+    margin: 0.5rem 0 0;
+    text-align: center;
+    font-size: 0.8rem;
+    opacity: 0.55;
+  }
+  .small-hint.left {
+    text-align: left;
+  }
+  .blurb {
+    margin: 0 0 0.8rem;
+    text-align: left;
+    opacity: 0.7;
+    font-size: 0.9rem;
+  }
+
+  /* Bereiche */
+  .block {
+    margin-top: 1.6rem;
+  }
+  .sec-title {
+    margin: 0 0 0.8rem;
+    font-size: 1.05rem;
+    font-weight: 700;
+    opacity: 0.85;
+  }
+
+  /* Charakter */
+  .char {
+    position: relative;
+    display: flex;
+    align-items: center;
+    max-width: 40rem;
+    margin: 0 auto;
+    gap: 1rem;
+    padding: 1rem 1.1rem;
+    background: radial-gradient(ellipse at 5% 0%, rgba(255, 126, 179, 0.18), transparent 42%), linear-gradient(120deg, #29203f, #191a2b 75%);
+    border: 1px solid rgba(200, 169, 255, 0.35);
+    border-radius: 18px;
+    box-shadow: 0 12px 35px rgba(0, 0, 0, 0.25), inset 0 1px rgba(255, 255, 255, 0.12), 0 0 24px rgba(167, 139, 250, 0.12);
+    backdrop-filter: blur(8px);
+  }
+  .lvl {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 3.6rem;
+    height: 3.6rem;
+    font-size: 1.6rem;
+    font-weight: 800;
+    line-height: 1;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    background:
+            linear-gradient(#1a1730, #1a1730) padding-box,
+            linear-gradient(135deg, #ffd86b, #ff7eb3, #a78bfa) border-box;
+    color: #fff3d4;
+    text-shadow: 0 0 14px rgba(255, 216, 107, 0.55);
+    box-shadow: 0 0 0 4px rgba(167, 139, 250, 0.08), 0 0 22px rgba(167, 139, 250, 0.45), inset 0 0 16px rgba(255, 126, 179, 0.12);
+  }
+  .char-main {
+    flex: 1;
+    min-width: 0;
+  }
+  .lvl svg { width: 100%; height: 100%; overflow: visible; fill: currentColor; font-size: 44px; font-weight: 800; }
+  .char-title {
+    margin: 0;
+    font-size: 1.1rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: #f5eaff;
+  }
+  .bar {
+    height: 0.7rem;
+    margin: 0.55rem 0;
+    overflow: hidden;
+    background: rgba(8, 8, 20, 0.55);
+    box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.09);
+    border-radius: 999px;
+  }
+  .fill {
+    height: 100%;
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.3), transparent 55%), linear-gradient(90deg, #ffd86b, #ff7eb3, #a78bfa);
+    border-radius: 999px;
+    box-shadow: 0 0 12px rgba(255, 126, 179, 0.65);
+    transition: width 0.8s ease;
+  }
+  .char-meta {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0.2rem 0.8rem;
+    margin: 0;
+    font-size: 0.8rem;
+    color: #c9c1db;
+  }
+
+  /* Feedback nach einer Quest */
+  .celebrate {
+    position: relative;
+    margin-top: 1rem;
+    padding: 0.9rem 2.4rem 0.9rem 1.1rem;
+    text-align: left;
+    background: rgba(60, 179, 113, 0.14);
+    border: 1px solid rgba(60, 179, 113, 0.6);
+    border-radius: 14px;
+    box-shadow: 0 0 18px rgba(60, 179, 113, 0.3);
+    animation: pop 0.5s ease-out;
+  }
+  .celebrate.soft {
+    background: rgba(255, 255, 255, 0.05);
+    border-color: rgba(255, 255, 255, 0.25);
+    box-shadow: none;
+  }
+  .cel-title {
+    margin: 0;
+    font-size: 1.3rem;
+    font-weight: 800;
+  }
+  .cel-line {
+    margin: 0.25rem 0 0;
+    font-size: 0.9rem;
+    opacity: 0.85;
+  }
+  .close {
+    position: absolute;
+    top: 0.5rem;
+    right: 0.5rem;
+  }
+
+  /* Buttons: Glas-Look */
+  .btn {
+    cursor: pointer;
+    padding: 0.6rem 1.1rem;
+    font: inherit;
+    color: #f1f1f7;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    border-radius: 12px;
+    backdrop-filter: blur(8px);
+    transition: all 0.2s ease;
+  }
+  .btn:hover:not(:disabled) {
+    background: linear-gradient(135deg, rgba(168, 85, 247, 0.6), rgba(236, 72, 153, 0.6));
+    border-color: rgba(255, 255, 255, 0.7);
+    box-shadow: 0 0 20px rgba(168, 85, 247, 0.6);
+    transform: translateY(-2px);
+  }
+  .btn:active:not(:disabled) {
+    transform: translateY(0);
+  }
+  .btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+  .btn.on {
+    background: linear-gradient(135deg, rgba(168, 85, 247, 0.5), rgba(236, 72, 153, 0.5));
+    border-color: rgba(255, 255, 255, 0.6);
+  }
+  .btn.small {
+    padding: 0.35rem 0.7rem;
+    font-size: 0.85rem;
+  }
+  .btn.ghost {
+    background: none;
+    border-color: transparent;
+    opacity: 0.75;
+  }
+  .btn.success:hover:not(:disabled) {
+    background: rgba(60, 179, 113, 0.5);
+    box-shadow: 0 0 20px rgba(60, 179, 113, 0.7);
+  }
+  .btn.danger:hover:not(:disabled) {
+    background: rgba(255, 70, 90, 0.5);
+    box-shadow: 0 0 20px rgba(255, 70, 90, 0.7);
+  }
+  .roll,
+  .toggle {
+    display: block;
+    width: 100%;
+  }
+  .roll {
+    padding: 0.85rem 1.5rem;
+    font-size: 1.2rem;
+    font-weight: 600;
+    border-color: rgba(255, 216, 107, 0.6);
+  }
+  .toggle {
+    margin-top: 1.6rem;
+  }
+
+  /* Tabs für die Quest-Art */
+  .tabs {
+    display: flex;
+    gap: 0.4rem;
+    margin-bottom: 0.8rem;
+  }
+  .tab {
+    flex: 1;
+    cursor: pointer;
+    padding: 0.55rem 0.3rem;
+    font: inherit;
+    font-size: 0.9rem;
+    color: #f1f1f7;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    border-radius: 12px;
+    transition: all 0.2s ease;
+  }
+  .tab:hover {
+    background: rgba(255, 255, 255, 0.12);
+    border-color: rgba(255, 255, 255, 0.6);
+  }
+  .tab.sel {
+    background: linear-gradient(135deg, rgba(168, 85, 247, 0.5), rgba(236, 72, 153, 0.5));
+    border-color: rgba(255, 255, 255, 0.6);
+  }
+  .tab.locked:not(.sel) {
+    opacity: 0.65;
+  }
+
+  /* Gesperrte Odyssey */
+  .lock {
+    padding: 1rem 1.1rem;
+    text-align: left;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px dashed rgba(255, 255, 255, 0.3);
+    border-radius: 14px;
+  }
+  .lock-title {
+    margin: 0 0 0.3rem;
+    font-weight: 700;
+  }
+  .lock .blurb {
+    margin-bottom: 0.6rem;
+  }
+  .lock ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .lock li {
+    display: flex;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: 0.3rem 0;
+    font-size: 0.9rem;
+    opacity: 0.75;
+  }
+  .lock li.ok {
+    color: mediumseagreen;
+    opacity: 1;
+  }
+  .count {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Eingabefelder */
+  input:not([type="checkbox"]),
+  textarea,
+  select {
+    flex: 1;
+    min-width: 0;
+    padding: 0.6rem 0.8rem;
+    font: inherit;
+    color: inherit;
+    color-scheme: dark;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    border-radius: 10px;
+    outline: none;
+    transition: all 0.2s ease;
+  }
+  input:not([type="checkbox"]):focus,
+  textarea:focus,
+  select:focus {
+    border-color: #a78bfa;
+    box-shadow: 0 0 0 3px rgba(167, 139, 250, 0.3);
+  }
+  select {
+    cursor: pointer;
+  }
+  textarea {
+    box-sizing: border-box;
+    width: 100%;
+    min-height: 6rem;
+    resize: vertical;
+  }
+  option {
+    background: #1c1c2b;
+    color: #ececf4;
+  }
+  input[type="checkbox"] {
+    width: 1rem;
+    height: 1rem;
+    margin: 0;
+    cursor: pointer;
+    accent-color: #a78bfa;
+  }
+
+  /* Chips */
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    margin-bottom: 0.4rem;
+  }
+  .chips.small {
+    margin: 0.4rem 0 0;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0.1rem 0.55rem;
+    font-size: 0.75rem;
+    line-height: 1.3;
+    color: rgba(255, 255, 255, 0.8);
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 999px;
+  }
+  .chip.rar {
+    color: var(--rc);
+    background: color-mix(in srgb, var(--rc) 14%, transparent);
+    border-color: color-mix(in srgb, var(--rc) 50%, transparent);
+    font-weight: 600;
+  }
+  .chip.xp {
+    color: gold;
+    border-color: rgba(255, 215, 0, 0.35);
+    background: rgba(255, 215, 0, 0.08);
+  }
+  .chip.xp.dim {
+    color: rgba(255, 255, 255, 0.5);
+    background: rgba(255, 255, 255, 0.05);
+    border-color: rgba(255, 255, 255, 0.15);
+  }
+
+  /* Quest-Karten (aktiv und angeboten) */
+  .qcard {
+    margin-bottom: 0.8rem;
+  }
+  .date {
+    margin: 0.7rem 0 0.8rem;
+    font-size: 0.85rem;
+    opacity: 0.55;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    margin-top: 0.7rem;
+  }
+  .date + .actions {
+    margin-top: 0;
+  }
+  .offer-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-top: 0.4rem;
+  }
+
+  /* Während des Drehens */
+  .slot {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 7rem;
+    margin-bottom: 0.8rem;
+    padding: 1rem;
+    text-align: center;
+    border: 2px dashed rgba(255, 255, 255, 0.35);
+    border-radius: 14px;
+    animation: wiggle 0.15s infinite;
+  }
+  .slot h2 {
+    overflow-wrap: anywhere;
+  }
+  @keyframes wiggle {
+    0%   { transform: translateX(-2px) rotate(-0.5deg); }
+    50%  { transform: translateX(2px) rotate(0.5deg); }
+    100% { transform: translateX(-2px) rotate(-0.5deg); }
+  }
+
+  /* Liste */
+  .list {
+    margin-top: 0.9rem;
+  }
+  .list > textarea { margin-top: 0.7rem; }
+  .quest-description { margin: 0.35rem 0; font-size: 0.85rem; opacity: 0.75; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .preference-label { display: block; margin: 0.8rem 0 0.4rem; font-size: 0.85rem; font-weight: 600; }
+  .add,
+  .edit {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+  .add {
+    margin-bottom: 0.6rem;
+  }
+  .add input:not([type="checkbox"]),
+  .edit input:not([type="checkbox"]) {
+    flex: 1 1 14rem;
+  }
+  .edit input:not([type="checkbox"]) { flex-basis: 100%; }
+  .edit > textarea, .edit > .fields { flex: 1 1 100%; min-width: 0; }
+  .edit > .fields { margin-top: 0; }
+  .edit-stats { display: flex; flex: 1 1 100%; flex-wrap: wrap; gap: 0.6rem; }
+  .add-opts {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 0.6rem;
+  }
+  .add-opts label {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+  }
+  .add-opts select {
+    flex: none;
+    padding: 0.4rem 0.6rem;
+    font-size: 0.85rem;
+  }
+  .add-opts .check {
+    flex-direction: row;
+    align-items: center;
+    padding-bottom: 0.45rem;
+  }
+  .check {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: 0.85rem;
+    cursor: pointer;
+    opacity: 0.85;
+  }
+  .reward {
+    padding-bottom: 0.45rem;
+    font-size: 0.85rem;
+    color: gold;
+  }
+  .filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    margin: 0.9rem 0 0.8rem;
+  }
+  .chipbtn {
+    cursor: pointer;
+    padding: 0.25rem 0.7rem;
+    font: inherit;
+    font-size: 0.8rem;
+    color: #f1f1f7;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    border-radius: 999px;
+    transition: all 0.2s ease;
+  }
+  .chipbtn:hover {
+    background: rgba(255, 255, 255, 0.12);
+    border-color: rgba(255, 255, 255, 0.6);
+  }
+  .chipbtn.sel {
+    background: linear-gradient(135deg, rgba(168, 85, 247, 0.5), rgba(236, 72, 153, 0.5));
+    border-color: rgba(255, 255, 255, 0.6);
+  }
+  .list ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .list li {
+    position: relative;
+    margin-bottom: 0.5rem;
+    padding: 0.7rem 0.9rem;
+    text-align: left;
+    background: linear-gradient(135deg, color-mix(in srgb, var(--rc) 18%, #171622), #171622);
+    border: 1px solid color-mix(in srgb, var(--rc) 50%, transparent);
+    border-left: 3px solid var(--rc);
+    border-radius: 10px;
+  }
+  .quest-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem 0.7rem; margin-bottom: 0.6rem; }
+  .quest-kind { color: #e4e0ef; font-size: 0.72rem; font-weight: 700; }
+  .rarity-label, .quest-xp { font-family: "Trebuchet MS", system-ui, sans-serif; font-size: 0.7rem; font-weight: 900; letter-spacing: 0.1em; text-transform: uppercase; }
+  .rarity-label { color: var(--rc); }
+  .quest-xp { margin-left: auto; color: #ffe28a; white-space: nowrap; }
+  .quest-xp.dim { opacity: 0.55; }
+  .mythic { animation: mythic-glow 3s ease-in-out infinite alternate; }
+  @keyframes mythic-glow {
+    from { box-shadow: 0 0 5px rgba(255, 77, 227, 0.25); }
+    to { box-shadow: 0 0 16px rgba(255, 77, 227, 0.65), 0 0 24px rgba(125, 86, 255, 0.3); }
+  }
+  @media (prefers-reduced-motion: reduce) { .mythic { animation: none; } }
+  .list li:has(.edit) {
+    padding-right: 0.7rem;
+  }
+  .text {
+    display: block;
+    overflow-wrap: anywhere;
+    text-align: left;
+  }
+  .badge {
+    display: inline-block;
+    margin-left: 0.4rem;
+    padding: 0.05rem 0.45rem;
+    font-size: 0.7rem;
+    letter-spacing: 0.04em;
+    color: gold;
+    background: rgba(255, 215, 0, 0.12);
+    border: 1px solid rgba(255, 215, 0, 0.35);
+    border-radius: 999px;
+    vertical-align: middle;
+  }
+  .icons {
+    display: flex;
+    justify-content: flex-end;
+    gap: 0.15rem;
+    margin-left: auto;
+  }
+  .quest-footer, .log-footer { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 0.25rem 0.6rem; }
+  .list li .quest-footer { margin-top: 0.75rem; }
+  .quest-footer .chips.small { margin: 0; flex: 1 1 12rem; }
+  .quest-footer .chips.small, .tl-card:not(.editing) > .chips.small { flex-direction: column; align-items: flex-start; gap: 0.45rem; }
+  .tl-card:not(.editing) > .chips.small { margin-top: 0.75rem; }
+  .log-dates { flex: 1 1 12rem; min-width: 0; margin-top: 0.4rem; color: rgba(255, 255, 255, 0.55); font-size: 0.8rem; line-height: 1.4; }
+  .log-dates details { display: inline; }
+  .log-dates summary { display: inline-block; margin-left: 0.4rem; cursor: pointer; list-style: none; font-weight: 400; }
+  .log-dates summary::-webkit-details-marker { display: none; }
+  .log-dates summary:focus-visible { outline: 2px solid #a78bfa; outline-offset: 2px; }
+  .date-toggle::before { content: "+"; font-size: 1rem; }
+  .log-dates details[open] .date-toggle::before { content: "−"; }
+  .date-details { margin-top: 0.35rem; line-height: 1.5; }
+  .log-actions { display: flex; justify-content: flex-end; margin-left: auto; }
+  .icon {
+    cursor: pointer;
+    padding: 0.1rem 0.3rem;
+    font-size: 0.8rem;
+    line-height: 1;
+    color: rgba(255, 255, 255, 0.35);
+    background: none;
+    border: none;
+    border-radius: 6px;
+    transition: all 0.15s ease;
+  }
+  .remove-icon:hover,
+  .close:hover {
+    color: #ff5c6c;
+    background: rgba(255, 92, 108, 0.15);
+  }
+  .edit-icon:hover {
+    color: #a78bfa;
+    background: rgba(167, 139, 250, 0.15);
+  }
+  .once-icon {
+    font-size: 0.72rem;
+    font-weight: 700;
+  }
+  .once-icon:hover,
+  .once-icon.on {
+    color: gold;
+    background: rgba(255, 215, 0, 0.15);
+  }
+  .accept-icon:hover,
+  .accept-icon.on {
+    color: limegreen;
+    background: rgb(26 255 0 / 0.15);
+  }
+
+  /* Quest Log */
+  .timeline {
+    margin-top: 2.5rem;
+  }
+  .tl-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 1rem;
+  }
+  .timeline h3 {
+    margin: 0;
+    font-size: 1.1rem;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    opacity: 0.8;
+  }
+  .tl {
+    position: relative;
+    list-style: none;
+    margin: 0;
+    padding: 0 0 0 1.75rem;
+  }
+  .tl::before {
+    content: "";
+    position: absolute;
+    top: 0.5rem;
+    bottom: 0.5rem;
+    left: calc(0.45rem - 1px);
+    width: 2px;
+    background: rgba(255, 255, 255, 0.15);
+  }
+  .tl li {
+    position: relative;
+    margin-bottom: 0.9rem;
+  }
+  .dot {
+    position: absolute;
+    top: 0.9rem;
+    left: -1.75rem;
+    width: 0.9rem;
+    height: 0.9rem;
+    border-radius: 50%;
+    background: gold;
+    box-shadow: 0 0 10px gold;
+  }
+  .tl li.completed .dot {
+    background: mediumseagreen;
+    box-shadow: 0 0 10px mediumseagreen;
+  }
+  .tl li.abandoned .dot {
+    background: #ff5c6c;
+    box-shadow: 0 0 10px #ff5c6c;
+  }
+  .tl-card {
+    padding: 0.6rem 0.9rem;
+    text-align: left;
+    background: linear-gradient(135deg, color-mix(in srgb, var(--rc) 18%, #171622), #171622);
+    border: 1px solid color-mix(in srgb, var(--rc) 50%, transparent);
+    border-left: 3px solid var(--rc);
+    border-radius: 10px;
+  }
+  .tl-card.editing {
+    border-color: rgba(167, 139, 250, 0.5);
+  }
+  .tl-card.editing > input {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+  }
+  .tl-card.editing > textarea { display: block; width: 100%; box-sizing: border-box; margin-top: 0.6rem; }
+  .log-hint { color: #b7aecb; font-size: 0.78rem; line-height: 1.4; }
+  .log-folder { margin-top: 0.65rem; padding: 0.75rem; border: 1px solid rgba(167, 139, 250, 0.28); border-radius: 12px; background: linear-gradient(135deg, rgba(167, 139, 250, 0.1), rgba(76, 201, 240, 0.03)); }
+  .log-folder > summary { display: flex; justify-content: space-between; gap: 0.5rem; cursor: pointer; color: #e0c4ff; font-weight: 700; }
+  .folder-count { color: #b5a9ca; font-size: 0.75rem; font-weight: 400; }
+  .folder-stats { display: flex; flex-wrap: wrap; gap: 0.35rem; margin: 0.7rem 0; }
+  .folder-stats > span { padding: 0.25rem 0.45rem; border: 1px solid rgba(76, 201, 240, 0.2); border-radius: 8px; color: #d7edff; font-size: 0.72rem; }
+  .tl-title {
+    margin: 0;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+  .tl-meta {
+    margin: 0.4rem 0 0;
+    font-size: 0.8rem;
+    opacity: 0.55;
+  }
+
+  /* Editor-Modus im Log */
+  .fields {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    margin-top: 0.6rem;
+  }
+  .fields label {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+  }
+  .fields input:not([type="checkbox"]),
+  .fields select {
+    flex: none;
+    padding: 0.4rem 0.6rem;
+    font-size: 0.85rem;
+  }
+  .xp-input {
+    width: 5rem;
+  }
+  .lbl {
+    font-size: 0.72rem;
+    letter-spacing: 0.05em;
+    color: rgba(255, 255, 255, 0.5);
+  }
+  .row-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    margin-top: 0.7rem;
+  }
+  .confirm-text {
+    font-size: 0.85rem;
+    color: #ff8d99;
+  }
+
+  /* KI: Ideen */
+  .ideas {
+    margin-top: 0.9rem;
+  }
+  .settings .check {
+    margin-top: 0.7rem;
+  }
+  .idea-form {
+    margin-top: 0.7rem;
+  }
+  .error {
+    margin: 0.5rem 0;
+    font-size: 0.85rem;
+    text-align: left;
+    color: #ff8d99;
+  }
+  .idea {
+    margin-bottom: 0.6rem;
+    padding: 0.7rem 0.9rem;
+    text-align: left;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-left: 3px solid var(--rc);
+    border-radius: 10px;
+  }
+  .idea.added {
+    opacity: 0.5;
+  }
+  .idea-text {
+    margin: 0;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+  .idea-why {
+    margin: 0.2rem 0 0;
+    font-size: 0.82rem;
+    opacity: 0.6;
+  }
+  .idea-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    margin-top: 0.6rem;
+  }
+  .idea-row select {
+    flex: none;
+    padding: 0.25rem 0.5rem;
+    font-size: 0.8rem;
+    color: var(--rc);
+  }
+  .idea-row .btn {
+    margin-left: auto;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    :global(*) {
+      animation: none !important;
+      transition: none !important;
+    }
+  }
+</style>
