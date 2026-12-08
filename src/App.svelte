@@ -7,6 +7,7 @@
   import CharacterPanel from "./components/CharacterPanel.svelte";
   import StatsPanel from "./components/StatsPanel.svelte";
   import QuickComplete from "./components/QuickComplete.svelte";
+  import TradeOffer from "./components/TradeOffer.svelte";
   import Celebration from "./components/Celebration.svelte";
   import ActiveQuests from "./components/ActiveQuests.svelte";
   import QuestRoller from "./components/QuestRoller.svelte";
@@ -24,6 +25,7 @@
     <aside class="dashboard-side">
       <StatsPanel />
       <QuickComplete />
+      <TradeOffer />
     </aside>
 
     <!-- Mitte -->

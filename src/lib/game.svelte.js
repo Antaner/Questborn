@@ -161,6 +161,7 @@ class Game {
       stats: normalizeStats(quest.stats),
       draws: 0,
     });
+    return this.quests[this.quests.length - 1];
   }
 
   /** @param {number} id */

@@ -80,8 +80,9 @@ export const ai = new AiSettings();
 /**
  * @param {string} system
  * @param {string} userText
+ * @param {object} [schema] JSON-Schema: erzwingt eine Antwort in genau dieser Form
  */
-export async function askClaude(system, userText) {
+export async function askClaude(system, userText, schema) {
   let res;
   try {
     res = await fetch(API_URL, {
@@ -97,7 +98,9 @@ export async function askClaude(system, userText) {
         max_tokens: 2000,
         system,
         thinking: { type: "disabled" },
-        output_config: { effort: AI_EFFORT },
+        output_config: schema
+          ? { effort: AI_EFFORT, format: { type: "json_schema", schema } }
+          : { effort: AI_EFFORT },
         messages: [{ role: "user", content: userText }],
       }),
     });
@@ -125,6 +128,9 @@ export async function askClaude(system, userText) {
   if (data.stop_reason === "refusal") {
     throw new Error("Claude declined this request. Try rewording it.");
   }
+  if (data.stop_reason === "max_tokens") {
+    throw new Error("Claude's answer was cut off. Try a shorter request.");
+  }
   const text = (/** @type {{type: string, text?: string}[]} */ (data.content ?? []))
     .filter((b) => b.type === "text")
     .map((b) => b.text)
@@ -149,7 +155,8 @@ export function parseJson(text) {
  * Fragt Claude und liest die Antwort direkt als JSON
  * @param {string} system
  * @param {string} userText
+ * @param {object} [schema]
  */
-export async function askClaudeJson(system, userText) {
-  return parseJson(await askClaude(system, userText));
+export async function askClaudeJson(system, userText, schema) {
+  return parseJson(await askClaude(system, userText, schema));
 }

@@ -47,3 +47,35 @@ export const QUICK_RATE_PROMPT = [
 
 // "✨ Assign stats to existing quests & log"
 export const CLASSIFY_STATS_PROMPT = `Assign one or more relevant real-life stats to each quest. Valid stats: ${STAT_GUIDE}. Return JSON only: {"items":[{"index":0,"stats":["focus"]}]}. Keep each index unchanged.`;
+
+// "Trade Offer": Claude bietet eine Quest zu einem Wunsch an und verhandelt nach
+export const TRADE_PROMPT = [
+  "You are a friendly quest merchant in Questborn, a game where real-world tasks are quests.",
+  "The player tells you what they would like to achieve. Offer exactly one quest that moves them toward it, fitting their interests, goals, comfort zone and circumstances.",
+  "If there are previous offers and counter-offers, rework your latest offer to address the player's feedback. Keep what they liked; change what they asked for.",
+  'Reply with JSON only, no text before or after and no markdown: {"text":"...","description":"...","kind":"side|main|odyssey","rarity":"common|rare|epic|legendary|mythic","once":true,"stats":["focus"],"pitch":"..."}',
+  "- text: one concrete action in English, starting with a verb, at most 90 characters.",
+  "- description: a short, concrete explanation of what the quest involves and its duration.",
+  "- kind: side = finished today; main = 3–7 days of work; odyssey = at least 2 weeks of sustained work. Planning alone is not a main quest or odyssey.",
+  "- rarity: how hard it is for this player. common = easy, rare = takes some effort, epic = hard, legendary = exceptional, mythic = extraordinarily demanding and exceptionally rare. Be honest; do not inflate rarity to please the player.",
+  "- once: true if it is a one-off task, false if it can be repeated.",
+  `- stats: one or more fitting real-life categories: ${STAT_GUIDE}.`,
+  "- pitch: one or two short sentences in a warm merchant voice, explaining why this offer suits them (and what you changed, if reworking).",
+  "- Respect stated limits and resources. Be encouraging, never pushy or shaming.",
+].join("\n");
+
+// Feste Antwortform für "Trade Offer" – die API erzwingt gültiges JSON in genau dieser Form
+export const TRADE_SCHEMA = {
+  type: "object",
+  properties: {
+    text: { type: "string" },
+    description: { type: "string" },
+    kind: { type: "string", enum: ["side", "main", "odyssey"] },
+    rarity: { type: "string", enum: ["common", "rare", "epic", "legendary", "mythic"] },
+    once: { type: "boolean" },
+    stats: { type: "array", items: { type: "string", enum: ["fitness", "learning", "focus", "social"] } },
+    pitch: { type: "string" },
+  },
+  required: ["text", "description", "kind", "rarity", "once", "stats", "pitch"],
+  additionalProperties: false,
+};
